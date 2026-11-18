@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/containerd/containerd/log"
@@ -290,7 +289,6 @@ func (h *SidecarHandler) renderPod(spanCtx context.Context, data commonIL.Retrie
 			runtime_command = append(runtime_command, image)
 		case "enroot":
 			containerName := container.Name + string(data.Pod.UID)
-			mounts = strings.ReplaceAll(mounts, ":ro", "")
 			runtime_command = append(runtime_command, mounts)
 			runtime_command = append(runtime_command, containerName)
 		}
