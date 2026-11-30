@@ -667,6 +667,7 @@ func (h *SidecarHandler) LoadJIDs() error {
 			JID, err := os.ReadFile(path + entry.Name() + "/" + "JobID.jid")
 			if err != nil {
 				log.G(h.Ctx).Debug(err)
+				h.failLostGangMember(path + entry.Name())
 				continue
 			} else {
 				podUID, err = os.ReadFile(path + entry.Name() + "/" + "PodUID.uid")

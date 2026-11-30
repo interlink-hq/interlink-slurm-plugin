@@ -57,14 +57,20 @@ The rank comes from `batch.kubernetes.io/job-completion-index`; the head is the 
 `ray.io/node-type: head` or the JobSet replicated job `launcher`. `/create` buffers the
 members until the group is complete, answering every member before the last with no job
 ID, then submits the same job as `/createPodGroup`; the pods answered without the job ID
-follow the job's state at their next status. A pod that names its group without its size
-is refused with 400.
+follow the job's state at their next status. A pod sent again once its group is submitted
+gets the group's job, also after a restart of the plugin. A pod that names its group
+without its size, or with another size than the group's first pod, is refused with 400. A
+new pod of a group whose job still runs is refused with 503: the job runs only the pods it
+was submitted with.
 
 A group still incomplete after `GangTimeout` (or `GANGTIMEOUT`; default `10m`) is
-abandoned: the files of its buffered pods are removed. The delete of a buffered pod drops
-it from its group. While `/create` buffers a group, `/createPodGroup` refuses with 503 the
-pods of the same namespace sent as the same `groupUID`, and it refuses with 400 a pod
-whose `kueue.x-k8s.io/pod-group-name` is not its `groupUID`.
+abandoned: the files of its buffered pods are removed and their status is failed, with
+reason `GangNotSubmitted`, until they are deleted. A restart of the plugin fails the pods
+it was buffering the same way, since the buffer is kept in memory. The delete of a
+buffered pod drops it from its group. While `/create` buffers a group, `/createPodGroup`
+refuses with 503 the pods of the same namespace sent as the same `groupUID` or the same
+`kueue.x-k8s.io/pod-group-name`, and it refuses with 400 a group whose pods name different
+groups in `kueue.x-k8s.io/pod-group-name`.
 
 ## How the job starts: the site file
 

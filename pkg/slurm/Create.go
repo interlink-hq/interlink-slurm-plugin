@@ -114,6 +114,12 @@ func (h *SidecarHandler) createPod(spanCtx context.Context, data commonIL.Retrie
 		// to a group that timed out while it is being rendered.
 		h.GangMu.Lock()
 		defer h.GangMu.Unlock()
+		// A pod sent again once its group was submitted, also after a restart, gets
+		// the group's job; its files belong to that job and are not rendered again.
+		if jid := h.gangJobLocked(string(data.Pod.UID)); jid != "" {
+			log.G(h.Ctx).Infof("Pod %s/%s was already submitted as gang job %s", data.Pod.Namespace, data.Pod.Name, jid)
+			return CreateStruct{PodUID: string(data.Pod.UID), PodJID: jid}, nil
+		}
 		h.sweepGangsLocked(spanCtx)
 	}
 

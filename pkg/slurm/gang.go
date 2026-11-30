@@ -936,6 +936,73 @@ func removeMemberDirs(m *BufferedMember) {
 	}
 }
 
+// gangWaitFile marks the files directory of a member /create buffers. A restart
+// loses the buffer: LoadJIDs then fails the members it finds by this file. Their
+// job directory, when it is elsewhere, goes with their /delete.
+const gangWaitFile = "gang.waiting"
+
+// gangFailedFile, in the files directory of a member whose group was not
+// submitted, holds why. /status reports the pod failed with it until /delete
+// removes the directory.
+const gangFailedFile = "gang.failed"
+
+// ReasonGangNotSubmitted is the reason of the containers of a pod whose group was
+// not submitted.
+const ReasonGangNotSubmitted = "GangNotSubmitted"
+
+// failGangMember removes a member's files, as removeMemberDirs does, and leaves in
+// its files directory only gangFailedFile with reason.
+func failGangMember(ctx context.Context, filesPath, workDir, reason string) {
+	os.RemoveAll(filesPath)
+	if workDir != "" && workDir != filesPath {
+		os.RemoveAll(workDir)
+	}
+	err := os.MkdirAll(filesPath, 0o700)
+	if err == nil {
+		err = os.WriteFile(filesPath+"/"+gangFailedFile, []byte(reason), 0o600)
+	}
+	if err != nil {
+		log.G(ctx).Warningf("Unable to record in %s that its group was not submitted: %v", filesPath, err)
+	}
+}
+
+// gangFailure returns why the group of the pod with files directory filesPath was
+// not submitted, and when that was recorded, if failGangMember recorded it.
+func gangFailure(filesPath string) (string, time.Time, bool) {
+	name := filesPath + "/" + gangFailedFile
+	info, err := os.Stat(name)
+	if err != nil {
+		return "", time.Time{}, false
+	}
+	reason, err := os.ReadFile(name) //nolint:gosec // the path is built from the plugin's data root
+	if err != nil {
+		return "", time.Time{}, false
+	}
+	return string(reason), info.ModTime(), true
+}
+
+// failLostGangMember fails a member /create had buffered when the plugin stopped:
+// the buffer is gone, so its group cannot complete.
+func (h *SidecarHandler) failLostGangMember(filesPath string) {
+	if _, err := os.Stat(filesPath + "/" + gangWaitFile); err != nil {
+		return
+	}
+	log.G(h.Ctx).Warningf("%s: its group was waiting for its pods when the plugin stopped; failing the pod", filesPath)
+	failGangMember(h.Ctx, filesPath, "", "the plugin restarted while the group was waiting for its pods")
+}
+
+// gangJobLocked returns the job of a gang member already submitted, or "". The
+// caller MUST hold h.GangMu.
+func (h *SidecarHandler) gangJobLocked(uid string) string {
+	if h.JIDs == nil {
+		return ""
+	}
+	if j, ok := (*h.JIDs)[uid]; ok && j.Gang {
+		return j.JID
+	}
+	return ""
+}
+
 // bufferGangMember buffers one rendered member of a group that /create receives
 // pod by pod and, if this arrival completes the group, submits ONE sbatch for the
 // whole group through submitGang, as /createPodGroup does. It returns
@@ -985,11 +1052,12 @@ func (h *SidecarHandler) bufferGangMember(ctx context.Context, member *BufferedM
 			return entry.JID, true, nil
 		}
 
-		// A pod UID we have NEVER seen arrives for an already-submitted gang. Two
-		// legitimate causes, distinguished by asking SLURM about the entry's JID:
-		//   - the job is still ALIVE -> this is a replacement pod (the operator
-		//     recreated one member while the allocation lives on); bind it to the
-		//     live shared JID, never resubmit over a running gang;
+		// A pod UID we have NEVER seen arrives for an already-submitted gang. The
+		// job runs only the members it was submitted with, so the pod cannot join
+		// it; SLURM tells, by the entry's JID, what to do:
+		//   - the job is still ALIVE -> refuse with 503, as /createPodGroup does;
+		//     the virtual kubelet fails the pod, and a pod its controller creates
+		//     once this job is gone starts the group's next one;
 		//   - the job is GONE (ran and aged out of the controller - the squeue
 		//     probe echoes "Invalid job id") -> the whole workload was deleted and
 		//     recreated under the same group name; the entry is STALE. Handing out
@@ -1001,13 +1069,8 @@ func (h *SidecarHandler) bufferGangMember(ctx context.Context, member *BufferedM
 		// concurrent new-generation arrivals so exactly one of them rebuilds the
 		// entry.
 		if !gangJobIsGone(ctx, h.Config, entry.JID) {
-			if err := stampJID(ctx, h.JIDs, member.PodUID, member.Namespace, entry.JID, member.FilesPath, member.WorkDir); err != nil {
-				removeMemberDirs(member)
-				return "", false, submitFailure(err)
-			}
-			entry.Members[member.PodUID] = member
-			log.G(ctx).Warningf("Gang '%s': new pod %s joined an already-submitted LIVE gang (JID %s); binding as replacement", key, member.PodUID, entry.JID)
-			return entry.JID, true, nil
+			removeMemberDirs(member)
+			return "", false, &createError{code: http.StatusServiceUnavailable, err: fmt.Errorf("group %s still runs as job %s, which pod %s is not part of", gangName, entry.JID, member.Pod.Name)}
 		}
 		log.G(ctx).Warningf("Gang '%s': submitted JID %s is gone from SLURM; dropping the stale entry and starting a fresh generation with pod %s", key, entry.JID, member.PodUID)
 		entry = newGangBuffer(gangName, size)
@@ -1023,6 +1086,21 @@ func (h *SidecarHandler) bufferGangMember(ctx context.Context, member *BufferedM
 		return "", false, &createError{code: http.StatusServiceUnavailable, err: fmt.Errorf("group %s: sbatch ran but its job was not recorded (%d of %d pods not deleted yet)", gangName, len(entry.Members), entry.Size)}
 	}
 
+	_, buffered := entry.Members[member.PodUID]
+	if size != entry.Size {
+		if !buffered {
+			removeMemberDirs(member)
+		}
+		return "", false, &createError{code: http.StatusBadRequest, err: fmt.Errorf("pod %s gives group %s %d pods, its first pod %d", member.Pod.Name, gangName, size, entry.Size)}
+	}
+	// Written before the pod is acknowledged, for LoadJIDs (failLostGangMember).
+	_ = os.Remove(member.FilesPath + "/" + gangFailedFile)
+	if err := os.WriteFile(member.FilesPath+"/"+gangWaitFile, nil, 0o600); err != nil {
+		if !buffered {
+			removeMemberDirs(member)
+		}
+		return "", false, &createError{code: http.StatusInternalServerError, err: fmt.Errorf("group %s: %w", gangName, err)}
+	}
 	entry.Members[member.PodUID] = member
 
 	if len(entry.Members) < entry.Size {
@@ -1157,8 +1235,8 @@ func (h *SidecarHandler) removeGangMemberOnDelete(ctx context.Context, uid strin
 }
 
 // sweepGangsLocked abandons any group /create has buffered for longer than the
-// configured timeout: it removes every buffered member's dirs and drops the
-// entry. A group whose sbatch ran is never swept: it goes with the /delete of its
+// configured timeout: it fails every buffered member (failGangMember) and drops
+// the entry. A group whose sbatch ran is never swept: it goes with the /delete of its
 // pods. Caller MUST hold h.GangMu.
 func (h *SidecarHandler) sweepGangsLocked(ctx context.Context) {
 	if h.GangTable == nil {
@@ -1170,8 +1248,9 @@ func (h *SidecarHandler) sweepGangsLocked(ctx context.Context) {
 			continue
 		}
 		log.G(ctx).Warningf("Gang '%s' timed out %d/%d after %s; abandoning buffered members", name, len(entry.Members), entry.Size, timeout)
+		reason := fmt.Sprintf("group %s got %d of its %d pods within %s", entry.Name, len(entry.Members), entry.Size, timeout)
 		for _, m := range entry.Members {
-			removeMemberDirs(m)
+			failGangMember(ctx, m.FilesPath, m.WorkDir, reason)
 		}
 		delete(h.GangTable, name)
 	}

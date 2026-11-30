@@ -265,6 +265,10 @@ func TestCreatePodGroupSingularityPassesNoEnv(t *testing.T) {
 	}
 }
 
+// testWorkloadName is the pods' group name in the /createPodGroup tests where it is
+// not groupUID.
+const testWorkloadName = "wl-name"
+
 func TestCreatePodGroupRefusals(t *testing.T) {
 	sameUID := podGroupRequest(2)
 	sameUID.Pods[1].Pod.UID = sameUID.Pods[0].Pod.UID
@@ -273,13 +277,19 @@ func TestCreatePodGroupRefusals(t *testing.T) {
 	noGroup := podGroupRequest(2)
 	noGroup.GroupUID = ""
 	otherGroup := podGroupRequest(2)
+	otherGroup.Pods[0].Pod.Labels = map[string]string{PodGroupNameLabel: testWorkloadName}
 	otherGroup.Pods[1].Pod.Labels = map[string]string{PodGroupNameLabel: "other"}
+	// The pods' group name need not be groupUID, as when groupUID is a Workload's UID.
+	named := podGroupRequest(2)
+	for i := range named.Pods {
+		named.Pods[i].Pod.Labels = map[string]string{PodGroupNameLabel: testWorkloadName}
+	}
 
 	tests := []struct {
 		name    string
 		req     PodGroupCreateRequest
 		gangOff bool
-		buffer  bool
+		buffer  string
 		want    int
 	}{
 		{name: "gang scheduling off", req: podGroupRequest(2), gangOff: true, want: http.StatusBadRequest},
@@ -287,15 +297,17 @@ func TestCreatePodGroupRefusals(t *testing.T) {
 		{name: "no pods", req: PodGroupCreateRequest{GroupUID: testGroup}, want: http.StatusBadRequest},
 		{name: "two pods with one UID", req: sameUID, want: http.StatusBadRequest},
 		{name: "pod without UID", req: noUID, want: http.StatusBadRequest},
-		{name: "pod of another group", req: otherGroup, want: http.StatusBadRequest},
-		{name: "group buffered by /create", req: podGroupRequest(2), buffer: true, want: http.StatusServiceUnavailable},
+		{name: "pods of two groups", req: otherGroup, want: http.StatusBadRequest},
+		{name: "group named apart from its UID", req: named, want: http.StatusOK},
+		{name: "group buffered by /create", req: podGroupRequest(2), buffer: testGroup, want: http.StatusServiceUnavailable},
+		{name: "group buffered by /create under its pods' group name", req: named, buffer: testWorkloadName, want: http.StatusServiceUnavailable},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			h, _, _, sbatchCount := newPodGroupHandler(t, "echo 'Submitted batch job 42'")
 			h.Config.GangSchedulingEnabled = !tt.gangOff
-			if tt.buffer {
-				if rec := submitPod(t, h, kueueMemberPod("uid-a", testGroup, 0, 2)); rec.Code != http.StatusOK {
+			if tt.buffer != "" {
+				if rec := submitPod(t, h, kueueMemberPod("uid-a", tt.buffer, 0, 2)); rec.Code != http.StatusOK {
 					t.Fatalf("buffer: code %d, body %q", rec.Code, rec.Body.String())
 				}
 			}
@@ -303,11 +315,15 @@ func TestCreatePodGroupRefusals(t *testing.T) {
 			if rec.Code != tt.want {
 				t.Fatalf("code %d, want %d; body %q", rec.Code, tt.want, rec.Body.String())
 			}
-			if tt.buffer && !strings.Contains(rec.Body.String(), "pod by pod") {
+			if tt.buffer != "" && !strings.Contains(rec.Body.String(), "pod by pod") {
 				t.Fatalf("body %q, want the group named as being created pod by pod", rec.Body.String())
 			}
-			if n := countLines(t, sbatchCount); n != 0 {
-				t.Fatalf("sbatch ran %d times", n)
+			wantSbatch := 0
+			if tt.want == http.StatusOK {
+				wantSbatch = 1
+			}
+			if n := countLines(t, sbatchCount); n != wantSbatch {
+				t.Fatalf("sbatch ran %d times, want %d", n, wantSbatch)
 			}
 		})
 	}

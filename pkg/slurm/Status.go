@@ -524,6 +524,12 @@ func (h *SidecarHandler) StatusHandler(w http.ResponseWriter, r *http.Request) {
 						resp = append(resp, commonIL.PodStatus{PodName: pod.Name, PodUID: string(pod.UID), PodNamespace: pod.Namespace, Containers: containerStatuses})
 					}
 				}
+			} else if reason, at, failed := gangFailure(h.Config.DataRootFolder + pod.Namespace + "-" + uid); failed {
+				// Its group was not submitted (gang.go, failGangMember): no job will run it.
+				for _, ct := range pod.Spec.Containers {
+					containerStatuses = append(containerStatuses, terminatedContainerStatus(ct.Name, at, at, 1, ReasonGangNotSubmitted, reason))
+				}
+				resp = append(resp, commonIL.PodStatus{PodName: pod.Name, PodUID: string(pod.UID), PodNamespace: pod.Namespace, Containers: containerStatuses})
 			} else {
 				for _, ct := range pod.Spec.Containers {
 					containerStatus := v1.ContainerStatus{Name: ct.Name, State: v1.ContainerState{}, Ready: false}

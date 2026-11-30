@@ -1130,8 +1130,9 @@ func TestGangGuaranteeTimeout(t *testing.T) {
 }
 
 // The sweeper abandons a group /create has buffered for longer than GangTimeout:
-// its members' directories go (the job directory too, when it is elsewhere) and
-// the group is forgotten. A group within the timeout stays.
+// its members' files go (the job directory too, when it is elsewhere), /status
+// reports them failed, and the group is forgotten. A group within the timeout
+// stays.
 func TestSweepAbandonsTimedOutBuffer(t *testing.T) {
 	h, dataRoot, _ := newHandlerWithStubs(t, "111")
 	h.Config.GangTimeout = "1m"
@@ -1156,11 +1157,10 @@ func TestSweepAbandonsTimedOutBuffer(t *testing.T) {
 	if _, ok := h.GangTable[gangKey(testNamespace, "old")]; ok {
 		t.Error("the timed-out group is still buffered")
 	}
-	for _, dir := range []string{memberDir(dataRoot, "old-a"), oldWorkDir} {
-		if _, err := os.Stat(dir); !os.IsNotExist(err) {
-			t.Errorf("%s left behind: %v", dir, err)
-		}
+	if _, err := os.Stat(oldWorkDir); !os.IsNotExist(err) {
+		t.Errorf("%s left behind: %v", oldWorkDir, err)
 	}
+	assertGangNotSubmitted(t, h, dataRoot, old)
 	if e := h.GangTable[gangKey(testNamespace, "new")]; e == nil || len(e.Members) != 1 {
 		t.Errorf("the group within the timeout: %+v, want 1 member buffered", e)
 	}
@@ -1532,11 +1532,12 @@ func TestStaleSubmittedGangStartsFreshGeneration(t *testing.T) {
 	}
 }
 
-// A NEW pod UID arriving while the submitted gang's job is still ALIVE is a
-// replacement pod (e.g. the operator recreated one member): bind it to the live
-// shared JID, do not resubmit.
-func TestNewUIDBindsToLiveSubmittedGang(t *testing.T) {
-	h, _, _ := newHandlerWithStubs(t, "111")
+// A NEW pod UID arriving while the submitted gang's job is still ALIVE (the
+// operator recreated one member, say) is refused with 503: the job runs only the
+// members it was submitted with, so the pod would be reported running without
+// ever being launched.
+func TestNewUIDRefusedWhileGroupJobRuns(t *testing.T) {
+	h, dataRoot, _ := newHandlerWithStubs(t, "111")
 	bin := filepath.Dir(h.Config.Sbatchpath)
 
 	if _, _, err := bufferPod(t, h, newGangMemberPod("h", "g1", GangRoleHead, 2, nil), 2); err != nil {
@@ -1552,15 +1553,20 @@ func TestNewUIDBindsToLiveSubmittedGang(t *testing.T) {
 	h.Config.Sbatchpath = writeStubScript(t, bin, "sbatch",
 		"echo x >> "+sbatchCalls+"\necho \"Submitted batch job 333\"")
 
-	jid, submitted, err := bufferPod(t, h, newGangMemberPod("r", "g1", GangRoleWorker, 2, nil), 2)
-	if err != nil {
-		t.Fatalf("replacement member errored: %v", err)
+	h.GangMu.Lock()
+	jid, submitted, cerr := h.bufferGangMember(h.Ctx, mkMember(t, dataRoot, "r", map[string]string{GangNameAnnotation: "g1", GangSizeAnnotation: "2"}), 2)
+	h.GangMu.Unlock()
+	if cerr == nil || cerr.code != http.StatusServiceUnavailable || submitted || jid != "" {
+		t.Fatalf("new pod of a running group: jid=%q submitted=%v err=%v, want a 503", jid, submitted, cerr)
 	}
-	if !submitted || jid != "111" {
-		t.Errorf("replacement pod must bind to the LIVE shared JID: jid=%q submitted=%v (want 111,true)", jid, submitted)
+	if e, ok := (*h.JIDs)["r"]; ok {
+		t.Errorf("the refused pod is registered on job %s", e.JID)
 	}
-	if e, ok := (*h.JIDs)["r"]; !ok || e.JID != "111" {
-		t.Errorf("replacement pod not registered on shared JID: %v", e)
+	if _, err := os.Stat(memberDir(dataRoot, "r")); !os.IsNotExist(err) {
+		t.Errorf("the refused pod's dir is left: %v", err)
+	}
+	if e := h.GangTable[gangKey(testNamespace, "g1")]; len(e.Members) != 2 {
+		t.Errorf("the running group holds %d members, want 2", len(e.Members))
 	}
 	if _, err := os.Stat(sbatchCalls); !os.IsNotExist(err) {
 		t.Error("no sbatch may be issued while the gang job is alive")
@@ -1671,5 +1677,100 @@ func TestKueuePodGroupKeys(t *testing.T) {
 	}
 	if ordered := assignRanks(idx); ordered[0].PodUID != "b" || ordered[1].PodUID != "a" {
 		t.Fatalf("ranks do not follow the completion index: %s, %s", ordered[0].PodUID, ordered[1].PodUID)
+	}
+}
+
+// assertGangNotSubmitted checks that pod's files are gone but for gangFailedFile,
+// and that /status reports it failed with ReasonGangNotSubmitted.
+func assertGangNotSubmitted(t *testing.T, h *SidecarHandler, dataRoot string, pod v1.Pod) {
+	t.Helper()
+	dir := memberDir(dataRoot, string(pod.UID))
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != gangFailedFile {
+		t.Errorf("%s holds %v (%v), want only %s", dir, entries, err, gangFailedFile)
+	}
+	pod.Spec.Containers = []v1.Container{{Name: testGangContainer}}
+	resetStatusCache()
+	t.Cleanup(resetStatusCache)
+	h.Config.Squeuepath = writeStubScript(t, t.TempDir(), "squeue", "exit 0")
+	body, err := json.Marshal([]*v1.Pod{&pod})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	h.StatusHandler(rec, httptest.NewRequest(http.MethodGet, "/status", bytes.NewReader(body)))
+	var resp []commonIL.PodStatus
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || len(resp) != 1 || len(resp[0].Containers) != 1 {
+		t.Fatalf("status: %v, body %q", err, rec.Body.String())
+	}
+	term := resp[0].Containers[0].State.Terminated
+	if term == nil || term.ExitCode == 0 || term.Reason != ReasonGangNotSubmitted || term.Message == "" {
+		t.Errorf("status of a pod whose group was not submitted: %+v, want terminated with %s", resp[0].Containers[0].State, ReasonGangNotSubmitted)
+	}
+}
+
+// A pod of a submitted group sent to /create again, also after a restart that
+// lost the gang table, gets the group's job without being rendered or submitted
+// again: its files belong to the running job.
+func TestCreateSentAgainAfterSubmitReturnsJob(t *testing.T) {
+	h, dataRoot, _ := newHandlerWithStubs(t, "42")
+	a := kueueMemberPod("uid-a", "g1", 0, 2)
+	for _, pod := range []v1.Pod{a, kueueMemberPod("uid-b", "g1", 1, 2)} {
+		if rec := submitPod(t, h, pod); rec.Code != http.StatusOK {
+			t.Fatalf("create %s: code %d, body %q", pod.UID, rec.Code, rec.Body.String())
+		}
+	}
+	jobSh := memberDir(dataRoot, "uid-a") + "/job.sh"
+	if err := os.WriteFile(jobSh, []byte("the running job's script\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.GangTable = nil
+	h.Config.Sbatchpath = writeStubScript(t, t.TempDir(), "sbatch", "exit 1")
+
+	var created CreateStruct
+	if rec := submitPod(t, h, a); rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &created) != nil || created.PodJID != "42" {
+		t.Fatalf("create sent again: code %d, body %q, want job 42", rec.Code, rec.Body.String())
+	}
+	if raw, err := os.ReadFile(jobSh); err != nil || string(raw) != "the running job's script\n" { //nolint:gosec // a test path
+		t.Errorf("the running job's script was rendered again: %q, %v", raw, err)
+	}
+	if len(h.GangTable) != 0 {
+		t.Errorf("the pod was buffered again: %+v", h.GangTable)
+	}
+}
+
+// A restart loses what /create buffered: LoadJIDs fails the pods it held, and
+// /status reports them failed, instead of leaving them waiting for good.
+func TestRestartFailsBufferedMembers(t *testing.T) {
+	h, dataRoot, _ := newHandlerWithStubs(t, "42")
+	a := kueueMemberPod("uid-a", "g1", 0, 2)
+	var created CreateStruct
+	if rec := submitPod(t, h, a); rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &created) != nil || created.PodJID != "" {
+		t.Fatalf("buffer: code %d, body %q", rec.Code, rec.Body.String())
+	}
+
+	fresh := make(map[string]*JidStruct)
+	h2 := &SidecarHandler{Config: h.Config, JIDs: &fresh, Ctx: context.Background()}
+	if err := h2.LoadJIDs(); err != nil {
+		t.Fatalf("LoadJIDs: %v", err)
+	}
+	assertGangNotSubmitted(t, h2, dataRoot, a)
+}
+
+// A member that gives its group another size than the first one is refused
+// before it counts toward the group.
+func TestGangMemberWithAnotherSizeRefused(t *testing.T) {
+	h, dataRoot, _ := newHandlerWithStubs(t, "42")
+	if rec := submitPod(t, h, kueueMemberPod("uid-a", "g1", 0, 2)); rec.Code != http.StatusOK {
+		t.Fatalf("first member: code %d, body %q", rec.Code, rec.Body.String())
+	}
+	if rec := submitPod(t, h, kueueMemberPod("uid-b", "g1", 1, 3)); rec.Code != http.StatusBadRequest {
+		t.Fatalf("member with another size: code %d, body %q, want 400", rec.Code, rec.Body.String())
+	}
+	if e := h.GangTable[gangKey(testNamespace, "g1")]; e == nil || len(e.Members) != 1 || e.Submitted {
+		t.Errorf("group after the refusal: %+v, want 1 member buffered", e)
+	}
+	if _, err := os.Stat(memberDir(dataRoot, "uid-b")); !os.IsNotExist(err) {
+		t.Errorf("the refused member's dir is left: %v", err)
 	}
 }
