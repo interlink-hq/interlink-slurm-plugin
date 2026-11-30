@@ -164,8 +164,8 @@ func TestSubmitHandlerFlavorDefaults(t *testing.T) {
 		{name: "no limits", cpus: "4", mem: "2048"},
 		{name: "init container limits only", init: []v1.Container{{Name: "setup", Image: busyboxImage, Resources: limits("1", "100Mi")}}, cpus: "4", mem: "2048"},
 		{name: "init container limits above the flavor", init: []v1.Container{{Name: "setup", Image: busyboxImage, Resources: limits("6", "3Gi")}}, cpus: "6", mem: "3072"},
-		{name: "annotation flags", flags: "--cpus-per-task=8 --mem=8192", cpus: "8", mem: "8192"},
-		{name: "init container limits and annotation flags", init: []v1.Container{{Name: "setup", Image: busyboxImage, Resources: limits("16", "16Gi")}}, flags: "--cpus-per-task=8 --mem=8192", cpus: "16", mem: "16384"},
+		{name: "annotation flags", flags: testHeadFlags, cpus: "8", mem: "8192"},
+		{name: "init container limits and annotation flags", init: []v1.Container{{Name: "setup", Image: busyboxImage, Resources: limits("16", "16Gi")}}, flags: testHeadFlags, cpus: "16", mem: "16384"},
 		{name: "app limits, init container without", init: []v1.Container{{Name: "setup", Image: busyboxImage}}, app: limits("2", "1Gi"), cpus: "2", mem: "1024"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -198,8 +198,8 @@ func TestSubmitHandlerFlavorDefaults(t *testing.T) {
 					ContainerRuntime: singularityRuntime,
 					SingularityPath:  singularityRuntime,
 					DataRootFolder:   dataRoot,
-					Flavors:          map[string]FlavorConfig{"small": {Name: "small", CPUDefault: 4, MemoryDefault: "2G"}},
-					DefaultFlavor:    "small",
+					Flavors:          map[string]FlavorConfig{testFlavorSmall: {Name: testFlavorSmall, CPUDefault: 4, MemoryDefault: "2G"}},
+					DefaultFlavor:    testFlavorSmall,
 				},
 				JIDs: &jids,
 				Ctx:  context.Background(),

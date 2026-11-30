@@ -427,20 +427,63 @@ func produceGangSLURMScript(
 func gangNodeShape(ctx context.Context, ordered []*BufferedMember) (v1.Pod, ResourceLimits, bool, bool) {
 	head := ordered[0]
 	pod, limits := head.Pod, head.ResourceLimits
-	defaultCPU, defaultRAM := head.IsDefaultCPU, head.IsDefaultRAM
+	defaultCPU, defaultRAM := true, true
 	gpus := detectGPUResources(ctx, pod.Spec.Containers)
-	for _, m := range ordered[1:] {
-		if !m.IsDefaultCPU && (defaultCPU || m.ResourceLimits.CPU > limits.CPU) {
-			limits.CPU, defaultCPU = m.ResourceLimits.CPU, false
+	for i, m := range ordered {
+		cpu, mem, cpuSet, memSet := memberShape(m)
+		if cpuSet && (defaultCPU || cpu > limits.CPU) {
+			limits.CPU, defaultCPU = cpu, false
 		}
-		if !m.IsDefaultRAM && (defaultRAM || m.ResourceLimits.Memory > limits.Memory) {
-			limits.Memory, defaultRAM = m.ResourceLimits.Memory, false
+		if memSet && (defaultRAM || mem > limits.Memory) {
+			limits.Memory, defaultRAM = mem, false
 		}
-		if n := detectGPUResources(ctx, m.Pod.Spec.Containers); n > gpus {
+		if n := detectGPUResources(ctx, m.Pod.Spec.Containers); i > 0 && n > gpus {
 			pod.Spec.Containers, gpus = m.Pod.Spec.Containers, n
 		}
 	}
 	return pod, limits, defaultCPU, defaultRAM
+}
+
+// memberShape returns the CPUs and memory a member's job would get on its own,
+// and whether each is set: its limit (Create.go also takes it from the flavor's
+// default), or else the value of its --cpus-per-task or --mem annotation flag,
+// which buildSbatchFlags drops once the gang has a limit.
+func memberShape(m *BufferedMember) (cpu, mem int64, cpuSet, memSet bool) {
+	cpu, mem = m.ResourceLimits.CPU, m.ResourceLimits.Memory
+	cpuSet, memSet = !m.IsDefaultCPU, !m.IsDefaultRAM
+	if !cpuSet {
+		if n, err := strconv.ParseInt(annotationFlagValue(m.Pod.Annotations, "--cpus-per-task"), 10, 64); err == nil && n > 0 {
+			cpu, cpuSet = n, true
+		}
+	}
+	if !memSet {
+		v := annotationFlagValue(m.Pod.Annotations, "--mem")
+		if _, err := strconv.ParseInt(v, 10, 64); err == nil {
+			v += "M" // sbatch's unit for --mem
+		}
+		if n, err := parseMemoryString(v); err == nil && n > 0 {
+			mem, memSet = n, true
+		}
+	}
+	return cpu, mem, cpuSet, memSet
+}
+
+// annotationFlagValue returns the value the slurm-job.vk.io/flags annotation gives
+// flag, written --flag=value or --flag value, or "".
+func annotationFlagValue(annotations map[string]string, flag string) string {
+	for _, f := range splitSlurmFlags(annotations["slurm-job.vk.io/flags"]) {
+		if slurmFlagKey(f) != flag {
+			continue
+		}
+		parts := splitShellWords(f)
+		if _, value, ok := strings.Cut(parts[0], "="); ok {
+			return value
+		}
+		if len(parts) > 1 {
+			return parts[1]
+		}
+	}
+	return ""
 }
 
 // gangRankEnv are the variables emitGangPerRankLaunch sets for each rank with

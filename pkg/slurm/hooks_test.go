@@ -571,6 +571,27 @@ func TestGeneratePostStartScript_UseExistingTmpMount(t *testing.T) {
 	}
 }
 
+// A /tmp the pod mounts read-only stays read-only for the hook.
+func TestGeneratePostStartScript_KeepsTmpMountOptions(t *testing.T) {
+	cmd := ContainerCommand{
+		containerName:  "app",
+		containerImage: "docker://python:3.11-alpine",
+		runtimeCommand: []string{
+			"singularity", "exec", "--containall",
+			"--bind /host/data:/data --bind /host/emptydir:/tmp:ro",
+			"docker://python:3.11-alpine",
+		},
+		postStartHook: &LifecycleHookSpec{
+			Type:        LifecycleHookTypeExec,
+			ExecCommand: []string{"/bin/sh", "-c", "cat /tmp/marker"},
+		},
+	}
+	got := generatePostStartScript(testSlurmConfig(), cmd)
+	if !strings.Contains(got, "--bind /host/emptydir:/tmp:ro ") {
+		t.Errorf("hook must mount /tmp read-only as the container does, got:\n%s", got)
+	}
+}
+
 func TestGeneratePostStartScript_CreatesHookTmpWhenNoTmpMount(t *testing.T) {
 	// No /tmp volume mount → should create hook-tmp and use hookTmpBindMountArg
 	cmd := ContainerCommand{
@@ -682,10 +703,10 @@ const fakeEnrootStart = `#!/bin/bash
 set -euo pipefail
 [ "$1" = start ] || exit 0
 shift
-rc= mounts= envs=
+rc= mounts= envs= conf=
 while [ $# -gt 0 ]; do
   case "$1" in
-  -c|--conf) shift 2 ;;
+  -c|--conf) conf+=" $2"; shift 2 ;;
   --rc) rc=$(cat "$2"); echo "$2" >> "$FAKE_ENROOT_LOG.rc"; shift 2 ;;
   -m|--mount) [[ "$2" =~ ^[^[:space:]]+(:[^[:space:]]+)*$ ]] || exit 1; mounts+=" $2"; shift 2 ;;
   -e|--env) [[ "$2" =~ ^[[:alpha:]_][[:alnum:]_]*(=|$) ]] || exit 1; envs+=" $2"; shift 2 ;;
@@ -696,7 +717,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 name=$1; shift
-printf 'start %s rc=%s mounts=%s env=%s cmd=%s\n' "$name" "$rc" "${mounts# }" "${envs# }" "$(printf '[%s]' "$@")" >> "$FAKE_ENROOT_LOG"
+printf 'start %s rc=%s mounts=%s env=%s%s cmd=%s\n' "$name" "$rc" "${mounts# }" "${envs# }" "${conf:+ conf=${conf# }}" "$(printf '[%s]' "$@")" >> "$FAKE_ENROOT_LOG"
 `
 
 // fakeSingularityLog logs that singularity ran.
@@ -737,20 +758,25 @@ func TestPostStartHookEnrootJobScript(t *testing.T) {
 	enrootName := testContainer + string(pod.UID)
 	const socketDirMount = socketTestDir + ":" + socketTestDir
 
+	// The hook starts the container as job.sh does: with its --conf, its mounts (a
+	// read-only /tmp stays read-only), the socket directory and the group's env.
 	for _, tc := range []struct {
-		name, mounts, tmpMount string
-		hookTmp                bool
+		name, mounts, wantMounts string
+		hookTmp                  bool
 	}{
-		{name: "hook-tmp", tmpMount: "WORKDIR/hook-tmp:/tmp", hookTmp: true},
-		{name: "tmp volume", mounts: " --mount /host/emptydir:/tmp ", tmpMount: "/host/emptydir:/tmp"},
+		{name: "hook-tmp", wantMounts: socketDirMount + " WORKDIR/hook-tmp:/tmp", hookTmp: true},
+		{name: "tmp volume", mounts: " --mount /host/emptydir:/tmp ", wantMounts: "/host/emptydir:/tmp " + socketDirMount},
+		{name: "read-only tmp volume", mounts: " --mount /host/emptydir:/tmp:none:x-create=auto,rbind,ro ", wantMounts: "/host/emptydir:/tmp:none:x-create=auto,rbind,ro " + socketDirMount},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			workDir := t.TempDir()
+			runtimeCommand := append(prepareRuntimeCommand(config, v1.Container{}, pod.ObjectMeta), "--conf", "/env.conf", tc.mounts, enrootName)
 			commands := []ContainerCommand{{
-				runtimeCommand: append(prepareRuntimeCommand(config, v1.Container{}, pod.ObjectMeta), tc.mounts, enrootName),
+				runtimeCommand: injectSocketDir(runtimeCommand, enrootRuntime, socketTestDir),
 				containerName:  testContainer,
 				containerImage: busyboxImage,
 				postStartHook:  postStartTestHook(),
+				enrootEnv:      []string{"GROUP_VAR=1"},
 			}}
 			if _, err := produceSLURMScript(context.Background(), config, pod, workDir, pod.ObjectMeta, commands, ResourceLimits{CPU: 1, Memory: 1024 * 1024}, false, false, nil); err != nil {
 				t.Fatalf("produceSLURMScript() error: %v", err)
@@ -782,11 +808,11 @@ func TestPostStartHookEnrootJobScript(t *testing.T) {
 				t.Errorf("--rc file %s left behind", rcPath)
 			}
 
-			tmpMount := strings.ReplaceAll(tc.tmpMount, "WORKDIR", workDir)
+			mounts := strings.ReplaceAll(tc.wantMounts, "WORKDIR", workDir)
+			startedAs := " mounts=" + mounts + " env=INTERLINK_SOCKET_DIR=" + socketTestDir + " GROUP_VAR=1 conf=/env.conf"
 			want := []string{
-				"start " + enrootName + ` rc=exec "$@" mounts=` + tmpMount + " " + socketDirMount +
-					" env=INTERLINK_SOCKET_DIR=" + socketTestDir + " cmd=[timeout][30][/bin/sh][-c][" + postStartTestScript + "]",
-				"start " + enrootName + " rc= mounts=" + tmpMount + " env= cmd=[]",
+				"start " + enrootName + ` rc=exec "$@"` + startedAs + " cmd=[timeout][30][/bin/sh][-c][" + postStartTestScript + "]",
+				"start " + enrootName + " rc=" + startedAs + " cmd=[]",
 			}
 			if got := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n"); strings.Join(got, "\n") != strings.Join(want, "\n") {
 				t.Errorf("runtime calls\n%q\nwant\n%q", got, want)

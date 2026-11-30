@@ -173,20 +173,20 @@ func generatePreStopTrap(config SlurmConfig, commands []ContainerCommand) string
 // private /tmp and the marker file would never be found by the container.
 const hookTmpBindMountArg = `"${workingPath}/hook-tmp:/tmp"`
 
-// reTmpMount matches a singularity bind-spec whose container destination is
-// exactly /tmp (not a sub-path like /tmp-data or /tmp/sub).
-// Capture group 1 is the host-side path.
+// reTmpMount matches a singularity bind-spec or enroot mount whose container
+// destination is exactly /tmp (not a sub-path like /tmp-data or /tmp/sub).
+// Capture group 1 is the host-side path, group 2 the mount's options.
 // Examples that match:
 //
 //	" --bind /a/b:/tmp"        → m[1] = "/a/b"
-//	" --bind /a/b:/tmp:ro"     → m[1] = "/a/b"
+//	" --bind /a/b:/tmp:ro"     → m[1] = "/a/b", m[2] = "ro"
 //	" --bind /a/b:/tmp "       → m[1] = "/a/b"
 //
 // Limitation: host paths containing spaces are not supported because
 // prepareMounts does not quote them in the bind-spec string, and the
 // `[^:\s]+` capture group stops at the first whitespace character.
 // This matches the same constraint as the rest of the volume-mount code.
-var reTmpMount = regexp.MustCompile(`([^:\s]+):/tmp(?::|[\s]|$)`)
+var reTmpMount = regexp.MustCompile(`([^:\s]+):/tmp(?::(\S*))?(?:\s|$)`)
 
 // findTmpBindHostPath scans a runtime-command slice (as assembled by
 // Create.go / prepareRuntimeCommand) for an existing singularity --bind
@@ -201,12 +201,19 @@ var reTmpMount = regexp.MustCompile(`([^:\s]+):/tmp(?::|[\s]|$)`)
 // Returns the host path (left-hand side of the colon) when found, or an
 // empty string when /tmp is not explicitly bound in the command.
 func findTmpBindHostPath(runtimeCmd []string) string {
+	hostPath, _ := findTmpMount(runtimeCmd)
+	return hostPath
+}
+
+// findTmpMount is findTmpBindHostPath that also returns the mount's options,
+// such as "ro", or "" when it has none.
+func findTmpMount(runtimeCmd []string) (hostPath, options string) {
 	for _, elem := range runtimeCmd {
 		if m := reTmpMount.FindStringSubmatch(elem); m != nil {
-			return m[1]
+			return m[1], m[2]
 		}
 	}
-	return ""
+	return "", ""
 }
 
 // generatePostStartScript generates a shell-script fragment that runs a container's
@@ -249,11 +256,11 @@ func generatePostStartScript(config SlurmConfig, cmd ContainerCommand) string {
 	// Determine the mount of /tmp shared between the hook and the main
 	// container.  If the container already mounts /tmp via a volume, reuse
 	// that same host path; otherwise create a dedicated hook-tmp dir.
-	existingHostPath := findTmpBindHostPath(cmd.runtimeCommand)
+	existingHostPath, tmpOptions := findTmpMount(cmd.runtimeCommand)
 	if existingHostPath == "" {
 		sb.WriteString(`mkdir -p "${workingPath}/hook-tmp"` + "\n")
 	}
-	tmpMount := tmpMountArgs(config.ContainerRuntime, existingHostPath)
+	tmpMount := tmpMountArgs(config.ContainerRuntime, existingHostPath, tmpOptions)
 
 	sb.WriteString(fmt.Sprintf(
 		`printf "%%s\n" "$(date -Is --utc) Running postStart hook for container %s..." >> %s 2>&1`+"\n",
@@ -269,14 +276,17 @@ func generatePostStartScript(config SlurmConfig, cmd ContainerCommand) string {
 		switch {
 		case config.ContainerRuntime == "enroot" && len(cmd.runtimeCommand) > 0:
 			// Run inside the container job.sh created, the last element of the
-			// runtime command, with hookRCFile in place of the image's /etc/rc.
-			parts := []string{hookRCSetup, "&&", shellescape.Quote(config.EnrootPath), "start"}
-			for _, opt := range config.EnrootDefaultOptions {
-				parts = append(parts, shellescape.Quote(opt))
-			}
+			// runtime command, started as the container is: with its options,
+			// --conf, mounts and the group's env, and hookRCFile in place of the
+			// image's /etc/rc. A /tmp the container mounts itself comes with it,
+			// with its options.
+			launch := withEnrootEnv(cmd.runtimeCommand, cmd.enrootEnv)
+			parts := append([]string{hookRCSetup, "&&"}, launch[:len(launch)-1]...)
 			parts = append(parts, "--rc", hookRCFile)
-			parts = append(parts, tmpMount...)
-			parts = append(parts, enrootSocketDirExecArgs, shellescape.Quote(cmd.runtimeCommand[len(cmd.runtimeCommand)-1]), "timeout", "30")
+			if existingHostPath == "" {
+				parts = append(parts, tmpMount...)
+			}
+			parts = append(parts, launch[len(launch)-1], "timeout", "30")
 			parts = append(parts, quotedArgs...)
 			fmt.Fprintf(&sb, "%s >> %s 2>&1 || true\n", strings.Join(parts, " "), outFile)
 			sb.WriteString(`rm -f "$hook_rc"` + "\n")
@@ -346,15 +356,16 @@ func injectTmpBindMount(runtimeCmd []string, runtime string) []string {
 	}
 	result := make([]string, 0, len(runtimeCmd)+2)
 	result = append(result, runtimeCmd[:len(runtimeCmd)-1]...)
-	result = append(result, tmpMountArgs(runtime, "")...)
+	result = append(result, tmpMountArgs(runtime, "", "")...)
 	result = append(result, runtimeCmd[len(runtimeCmd)-1])
 	return result
 }
 
 // tmpMountArgs returns the runtime's flag and argument that mount host path
-// hostPath read-write at /tmp, or hook-tmp (hookTmpBindMountArg) when hostPath
-// is empty.  An existing path is quoted with shellescape.
-func tmpMountArgs(runtime, hostPath string) []string {
+// hostPath at /tmp with the given options (read-write when there are none), or
+// hook-tmp (hookTmpBindMountArg) when hostPath is empty.  An existing path is
+// quoted with shellescape.
+func tmpMountArgs(runtime, hostPath, options string) []string {
 	mountFlag := singularityBindFlag
 	if runtime == "enroot" {
 		mountFlag = enrootMountFlag
@@ -362,7 +373,11 @@ func tmpMountArgs(runtime, hostPath string) []string {
 	if hostPath == "" {
 		return []string{mountFlag, hookTmpBindMountArg}
 	}
-	return []string{mountFlag, shellescape.Quote(hostPath) + ":/tmp"}
+	spec := shellescape.Quote(hostPath) + ":/tmp"
+	if options != "" {
+		spec += ":" + shellescape.Quote(options)
+	}
+	return []string{mountFlag, spec}
 }
 
 // hookRCFile is the command script of the enroot start that runs a postStart
@@ -388,9 +403,6 @@ const (
 // a check can connect to the workload's unix socket. job.slurm exports
 // INTERLINK_SOCKET_DIR before it runs job.sh, where probes and hooks run.
 const socketDirExecArgs = `${INTERLINK_SOCKET_DIR:+--bind "$INTERLINK_SOCKET_DIR:$INTERLINK_SOCKET_DIR" --env "INTERLINK_SOCKET_DIR=$INTERLINK_SOCKET_DIR"}`
-
-// enrootSocketDirExecArgs is socketDirExecArgs for the enroot start of a lifecycle hook.
-const enrootSocketDirExecArgs = `${INTERLINK_SOCKET_DIR:+--mount "$INTERLINK_SOCKET_DIR:$INTERLINK_SOCKET_DIR" --env "INTERLINK_SOCKET_DIR=$INTERLINK_SOCKET_DIR"}`
 
 // injectSocketDir binds the pod's socket directory dir into the container at the
 // same path and sets INTERLINK_SOCKET_DIR to it, inserting both before the last
