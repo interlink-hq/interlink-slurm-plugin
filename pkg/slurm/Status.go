@@ -524,6 +524,12 @@ func (h *SidecarHandler) StatusHandler(w http.ResponseWriter, r *http.Request) {
 						resp = append(resp, commonIL.PodStatus{PodName: pod.Name, PodUID: string(pod.UID), PodNamespace: pod.Namespace, Containers: containerStatuses})
 					}
 				}
+			} else if reason, at, failed := gangFailure(h.Config.DataRootFolder + pod.Namespace + "-" + uid); failed {
+				// Its group was not submitted (gang.go, failGangMember): no job will run it.
+				for _, ct := range pod.Spec.Containers {
+					containerStatuses = append(containerStatuses, terminatedContainerStatus(ct.Name, at, at, 1, ReasonGangNotSubmitted, reason))
+				}
+				resp = append(resp, commonIL.PodStatus{PodName: pod.Name, PodUID: string(pod.UID), PodNamespace: pod.Namespace, Containers: containerStatuses})
 			} else {
 				for _, ct := range pod.Spec.Containers {
 					containerStatus := v1.ContainerStatus{Name: ct.Name, State: v1.ContainerState{}, Ready: false}
@@ -668,10 +674,15 @@ func (h *SidecarHandler) getClusterResources() (PingResponse, error) {
 	return resp, nil
 }
 
+// CapabilityPodGroup is listed in the ping answer when the pods of one Kueue pod
+// group (label kueue.x-k8s.io/pod-group-name, annotation
+// kueue.x-k8s.io/pod-group-total-count), created one by one, run as one job.
+const CapabilityPodGroup = "pod-group"
+
 // pluginCapabilities lists what the ping answer advertises.
 func pluginCapabilities(config SlurmConfig) []string {
 	if config.GangSchedulingEnabled {
-		return []string{CapabilityPodGroupCreate}
+		return []string{CapabilityPodGroup, CapabilityPodGroupCreate}
 	}
 	return nil
 }
