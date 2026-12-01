@@ -517,6 +517,65 @@ func TestGangNodeShapeTakesLargestMember(t *testing.T) {
 	}
 }
 
+// testHeadFlags and testFlavorSmall are the annotation flags and the flavor of the
+// resource sizing tests.
+const (
+	testHeadFlags   = "--cpus-per-task=8 --mem=8192"
+	testFlavorSmall = "small"
+)
+
+// The node fits what every member's job would get on its own: its limit (or its
+// flavor's default), or else its annotation flags. A worker's flavor default does
+// not override a larger head annotation, nor does the annotation hide a larger
+// worker.
+func TestGangNodeShapeTakesLargestOwnSize(t *testing.T) {
+	const gib = 1024 * 1024 * 1024
+	sized := func(cpu, gibs int64) func(*BufferedMember) {
+		return func(m *BufferedMember) {
+			m.ResourceLimits = ResourceLimits{CPU: cpu, Memory: gibs * gib}
+			m.IsDefaultCPU, m.IsDefaultRAM = false, false
+		}
+	}
+	annotated := map[string]string{testFlagsAnnotation: testHeadFlags}
+	for _, tc := range []struct {
+		name     string
+		headAnn  map[string]string
+		head     func(*BufferedMember)
+		workers  []func(*BufferedMember)
+		cpu, mem string
+	}{
+		{name: "head annotation over a worker's flavor default", headAnn: annotated, workers: []func(*BufferedMember){sized(4, 2)}, cpu: "8", mem: "8192"},
+		{name: "worker limit over the head annotation", headAnn: annotated, workers: []func(*BufferedMember){sized(16, 16)}, cpu: "16", mem: "16384"},
+		{name: "head limit, its annotation ignored as alone", headAnn: annotated, head: sized(2, 1), workers: []func(*BufferedMember){sized(4, 2)}, cpu: "4", mem: "2048"},
+		{name: "head annotation over smaller workers", headAnn: annotated, workers: []func(*BufferedMember){sized(2, 1), sized(4, 2)}, cpu: "8", mem: "8192"},
+		{name: "annotation with a space and a unit", headAnn: map[string]string{testFlagsAnnotation: "--cpus-per-task 8 --mem=8G"}, workers: []func(*BufferedMember){sized(4, 2)}, cpu: "8", mem: "8192"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dataRoot := t.TempDir() + string(os.PathSeparator)
+			head := mkMember(t, dataRoot, "h", tc.headAnn)
+			if tc.head != nil {
+				tc.head(head)
+			}
+			members := []*BufferedMember{head}
+			for i, size := range tc.workers {
+				w := mkMember(t, dataRoot, fmt.Sprintf("w%d", i), nil)
+				size(w)
+				members = append(members, w)
+			}
+			entry, ordered := gangOf("g1", members...)
+			s := gangScript(t, SlurmConfig{BashPath: testBashPath}, entry, ordered)
+			for _, want := range []string{"#SBATCH --cpus-per-task=" + tc.cpu + "\n", "#SBATCH --mem=" + tc.mem + "\n"} {
+				if !strings.Contains(s, want) {
+					t.Errorf("gang script missing %q\n---\n%s", want, s)
+				}
+			}
+			if strings.Count(s, "--cpus-per-task") != 1 || strings.Count(s, "--mem=") != 1 {
+				t.Errorf("one --cpus-per-task and one --mem wanted\n---\n%s", s)
+			}
+		})
+	}
+}
+
 // Every GPUFlag asks for the pod's GPUs on every node: --gpus counts the whole
 // job's, so it is the pod's count times the nodes.
 func TestGangGPUFlagAsksEveryNode(t *testing.T) {
