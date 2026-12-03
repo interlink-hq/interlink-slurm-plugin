@@ -27,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	commonIL "github.com/interlink-hq/interlink/pkg/interlink"
+	"github.com/intertwin-eu/interlink-slurm-plugin/pkg/batchsystem"
 
 	"go.opentelemetry.io/otel/attribute"
 	trace "go.opentelemetry.io/otel/trace"
@@ -818,82 +819,28 @@ func createEnvFile(Ctx context.Context, config SlurmConfig, podData commonIL.Ret
 		}
 	}
 
-	// Handle envFrom: inject all key-value pairs from referenced Secrets and ConfigMaps.
-	retrievedContainer, err := getRetrievedContainer(&podData, container.Name)
-	if err != nil {
-		log.G(Ctx).Warning("-- Could not find retrieved container for envFrom resolution: ", err)
-	} else {
-		for _, envFrom := range container.EnvFrom {
-			prefix := envFrom.Prefix
-
-			if envFrom.SecretRef != nil {
-				secret, err := getRetrievedSecret(retrievedContainer, envFrom.SecretRef.Name, container.Name, podData.Pod.Name)
-				if err != nil {
-					if envFrom.SecretRef.Optional != nil && *envFrom.SecretRef.Optional {
-						log.G(Ctx).Warning("-- Optional secret not found for envFrom: ", envFrom.SecretRef.Name)
-						continue
-					}
-					log.G(Ctx).Error(err)
-					return nil, nil, err
-				}
-				for k, v := range secret.Data {
-					tmp, ok := envFileLine(Ctx, config.ContainerRuntime, container.Name, prefix+k, string(v))
-					if !ok {
-						continue
-					}
-					envs_data = append(envs_data, tmp)
-					_, err := envfile.WriteString(tmp + "\n")
-					if err != nil {
-						log.G(Ctx).Error(err)
-						return nil, nil, err
-					}
-					log.G(Ctx).Debug("---- Written envfile from secret " + envFrom.SecretRef.Name + " key " + k)
-				}
-			}
-
-			if envFrom.ConfigMapRef != nil {
-				configMap, err := getRetrievedConfigMap(retrievedContainer, envFrom.ConfigMapRef.Name, container.Name, podData.Pod.Name)
-				if err != nil {
-					if envFrom.ConfigMapRef.Optional != nil && *envFrom.ConfigMapRef.Optional {
-						log.G(Ctx).Warning("-- Optional configMap not found for envFrom: ", envFrom.ConfigMapRef.Name)
-						continue
-					}
-					log.G(Ctx).Error(err)
-					return nil, nil, err
-				}
-				for k, v := range configMap.Data {
-					tmp, ok := envFileLine(Ctx, config.ContainerRuntime, container.Name, prefix+k, v)
-					if !ok {
-						continue
-					}
-					envs_data = append(envs_data, tmp)
-					_, err := envfile.WriteString(tmp + "\n")
-					if err != nil {
-						log.G(Ctx).Error(err)
-						return nil, nil, err
-					}
-					log.G(Ctx).Debug("---- Written envfile from configMap " + envFrom.ConfigMapRef.Name + " key " + k)
-				}
-			}
-		}
-	}
-
-	// env goes after envFrom: both runtimes keep the last value of a name, and env takes precedence.
-	for _, envVar := range container.Env {
-		tmp, ok := envFileLine(Ctx, config.ContainerRuntime, container.Name, envVar.Name, envVar.Value)
+	err = batchsystem.VisitContainerEnvironment(&podData, container, func(err error) {
+		log.G(Ctx).Warning("-- envFrom: ", err)
+	}, func(entry batchsystem.EnvironmentEntry) error {
+		tmp, ok := envFileLine(Ctx, config.ContainerRuntime, container.Name, entry.Name, entry.Value)
 		if !ok {
-			continue
+			return nil
 		}
-
 		envs_data = append(envs_data, tmp)
-
 		_, err := envfile.WriteString(tmp + "\n")
 		if err != nil {
-			log.G(Ctx).Error(err)
-			return nil, nil, err
-		} else {
-			log.G(Ctx).Debug("---- Written envfile file " + envfilePath + " line " + tmp)
+			return err
 		}
+		if entry.Source == "" {
+			log.G(Ctx).Debug("---- Written envfile file " + envfilePath + " line " + tmp)
+		} else {
+			log.G(Ctx).Debug("---- Written envfile from " + entry.Source + " key " + entry.Key)
+		}
+		return nil
+	})
+	if err != nil {
+		log.G(Ctx).Error(err)
+		return nil, nil, err
 	}
 
 	if config.ContainerRuntime == "enroot" {
@@ -1625,94 +1572,7 @@ func produceSLURMScript(
 		log.G(Ctx).Debug("---- Written job.slurm file")
 	}
 
-	sbatch_common_funcs_macros := `
-
-####
-# Functions
-####
-
-# Wait for 60 times 2s if the file exist. The file can be a directory or symlink or anything.
-waitFileExist() {
-  filePath="$1"
-  printf "%s\n" "$(date -Is --utc) Checking if file exists: ${filePath} ..."
-  i=1
-  iMax=60
-  while test "${i}" -le "${iMax}" ; do
-	if test -e "${filePath}" ; then
-	  printf "%s\n" "$(date -Is --utc) attempt ${i}/${iMax} file found ${filePath}"
-	  break
-	fi
-    printf "%s\n" "$(date -Is --utc) attempt ${i}/${iMax} file not found ${filePath}"
-	i=$((i + 1))
-    sleep 2
-  done
-}
-
-runInitCtn() {
-  ctn="$1"
-  shift
-  printf "%s\n" "$(date -Is --utc) Running init container ${ctn}..."
-  time ( "$@" ) &> ${workingPath}/init-${ctn}.out
-  exitCode="$?"
-  printf "%s\n" "${exitCode}" > ${workingPath}/init-${ctn}.status
-  waitFileExist "${workingPath}/init-${ctn}.status"
-  if test "${exitCode}" != 0 ; then
-    printf "%s\n" "$(date -Is --utc) InitContainer ${ctn} failed with status ${exitCode}" >&2
-    # InitContainers are fail-fast.
-    exit "${exitCode}"
-  fi
-}
-
-runCtn() {
-  ctn="$1"
-  shift
-  # This subshell below is NOT POSIX shell compatible, it needs for example bash.
-  time ( "$@" ) >> ${workingPath}/run-${ctn}.out 2>&1 &
-  pid="$!"
-  printf "%s\n" "$(date -Is --utc) Running in background ${ctn} pid ${pid}..."
-  pidCtns="${pidCtns} ${pid}:${ctn}"
-}
-
-waitCtns() {
-  # POSIX shell substring test below. Also, container name follows DNS pattern (hyphen alphanumeric, so no ":" inside)
-  # pidCtn=12345:container-name-rfc-dns
-  # ${pidCtn%:*} => 12345
-  # ${pidCtn#*:} => container-name-rfc-dns
-  for pidCtn in ${pidCtns} ; do
-    pid="${pidCtn%:*}"
-    ctn="${pidCtn#*:}"
-    printf "%s\n" "$(date -Is --utc) Waiting for container ${ctn} pid ${pid}..."
-    wait "${pid}"
-    exitCode="$?"
-    printf "%s\n" "${exitCode}" > "${workingPath}/run-${ctn}.status"
-    printf "%s\n" "$(date -Is --utc) Container ${ctn} pid ${pid} ended with status ${exitCode}."
-	waitFileExist "${workingPath}/run-${ctn}.status"
-  done
-  # Compatibility with jobScript, read the result of container .status files
-  for filestatus in $(ls ${workingPath}/*.status 2>/dev/null) ; do
-    exitCode=$(cat "$filestatus")
-    test "${highestExitCode}" -lt "${exitCode}" && highestExitCode="${exitCode}"
-  done
-}
-
-endScript() {
-  printf "%s\n" "$(date -Is --utc) End of script, highest exit code ${highestExitCode}..."
-  # Deprecated the sleep in favor of checking the status file with waitFileExist (see above).
-  #printf "%s\n" "$(date -Is --utc) Sleeping 30s in case of..."
-  # For some reason, the status files does not have the time for being written in some HPC, because slurm kills the job too soon.
-  #sleep 30
-
-  exit "${highestExitCode}"
-}
-
-####
-# Main
-####
-
-highestExitCode=0
-
-	`
-	stringToBeWritten.WriteString(sbatch_common_funcs_macros)
+	stringToBeWritten.WriteString(batchsystem.BashContainerFunctions)
 
 	// Adding tracability between pod and job ID.
 	stringToBeWritten.WriteString("\nprintf '%s\n' \"This pod ")
@@ -1773,9 +1633,7 @@ highestExitCode=0
 			stringToBeWritten.WriteString("\n")
 		}
 
-		if containerCommand.isInitContainer {
-			stringToBeWritten.WriteString("runInitCtn ")
-		} else {
+		if !containerCommand.isInitContainer {
 			// Inject postStart lifecycle hook before launching the container.
 			// The hook runs synchronously so that side-effects (e.g. creating
 			// marker files) are visible to the container's entrypoint.
@@ -1787,28 +1645,12 @@ highestExitCode=0
 				// mount "${workingPath}/hook-tmp" at /tmp.
 				containerCommand.runtimeCommand = injectTmpBindMount(containerCommand.runtimeCommand, config.ContainerRuntime)
 			}
-			stringToBeWritten.WriteString("runCtn ")
 		}
-		stringToBeWritten.WriteString(containerCommand.containerName)
-		stringToBeWritten.WriteString(" ")
-		stringToBeWritten.WriteString(strings.Join(withEnrootEnv(containerCommand.runtimeCommand, containerCommand.enrootEnv), " "))
-
-		if containerCommand.containerCommand != nil {
-			// Case the pod specified a container entrypoint array to override.
-			for _, commandEntry := range containerCommand.containerCommand {
-				stringToBeWritten.WriteString(" ")
-				// We convert from GO array to shell command, so escaping is important to avoid space, quote issues and injection vulnerabilities.
-				stringToBeWritten.WriteString(shellescape.Quote(commandEntry))
-			}
-		}
-		if containerCommand.containerArgs != nil {
-			// Case the pod specified a container command array to override.
-			for _, argsEntry := range containerCommand.containerArgs {
-				stringToBeWritten.WriteString(" ")
-				// We convert from GO array to shell command, so escaping is important to avoid space, quote issues and injection vulnerabilities.
-				stringToBeWritten.WriteString(shellescape.Quote(argsEntry))
-			}
-		}
+		stringToBeWritten.WriteString(batchsystem.BashContainerCommand(
+			containerCommand.containerName, containerCommand.isInitContainer,
+			withEnrootEnv(containerCommand.runtimeCommand, containerCommand.enrootEnv),
+			containerCommand.containerCommand, containerCommand.containerArgs,
+		))
 
 		// Generate probe scripts if enabled and not an init container
 		if config.EnableProbes && !containerCommand.isInitContainer && (len(containerCommand.readinessProbes) > 0 || len(containerCommand.livenessProbes) > 0 || len(containerCommand.startupProbes) > 0) {
@@ -1832,7 +1674,7 @@ highestExitCode=0
 	stringToBeWritten.WriteString(postfix)
 
 	// Waits for all containers to end, then exit with the highest exit code.
-	stringToBeWritten.WriteString("\nwaitCtns\nendScript\n\n")
+	stringToBeWritten.WriteString(batchsystem.BashContainerWait)
 
 	_, err = f.WriteString(stringToBeWritten.String())
 

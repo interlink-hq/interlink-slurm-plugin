@@ -1,4 +1,4 @@
-package slurm
+package batchsystem
 
 import (
 	"strings"
@@ -6,12 +6,12 @@ import (
 	v1 "k8s.io/api/core/v1"
 )
 
-// expandContainerArgs applies to a container's command or args what the kubelet applies
+// ExpandContainerArgs applies to a container's command or args what the kubelet applies
 // before it starts the container: $(VAR) becomes the value of the container's
 // environment variable VAR, $$ becomes $, and a reference to an unknown variable is
 // left as it is. Without it the job's shell sees the Kubernetes escapes: Katib, for
 // one, writes $$$$ for the shell's own PID and gets the PID twice.
-func expandContainerArgs(args []string, env []v1.EnvVar) []string {
+func ExpandContainerArgs(args []string, env []v1.EnvVar) []string {
 	if len(args) == 0 {
 		return args
 	}

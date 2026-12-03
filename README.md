@@ -90,6 +90,32 @@ and you will be able to find the built slurm-sd binary inside the bin directory.
 if the configuration file is correctly set according to your needs. You can find an example one under examples/config/SlurmConfig.yaml.
 Do not forget to set the SLURMCONFIGPATH environment variable to point to your config.
 
+To add a new batch backend, see the
+[development guide for new batch systems](DEVELOPMENT.md).
+
+### Shared pod scripts
+
+`pkg/batchsystem` provides reusable Bash fragments for pod containers:
+`BashContainerFunctions`, `BashContainerCommand`, and `BashContainerWait`.
+Backends can compose these into their job scripts to run init containers in
+order, run application containers concurrently, and record logs and exit
+statuses. Use Bash without `errexit` or `nounset`: application statuses are
+written in launch order when waiting for containers, rather than at exit. Set
+`workingPath` before launching containers; it must not contain shell whitespace
+or glob characters. Container names must be validated. Runtime commands are
+trusted, already-quoted shell words, not operators or assignment prefixes; use
+an executable such as `env` or `bash -c` when needed. Container command and
+argument values are quoted as literal shell arguments.
+Scheduler directives, submission, and gang allocation remain backend-specific.
+
+`VisitContainerEnvironment` visits retrieved Secret and ConfigMap `envFrom`
+values followed by explicit environment entries, allowing each container runtime
+to encode them appropriately. `ExpandContainerArgs` applies Kubernetes
+command/argument expansion to literal environment values. ValueFrom references
+must already be resolved upstream. `ReadContainerExitCode` reads the status
+files produced by the shared script helpers without inventing a status for a
+container that has not finished.
+
 ### :gear: A SLURM config example
 
 ```yaml

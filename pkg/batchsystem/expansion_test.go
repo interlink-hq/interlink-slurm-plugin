@@ -1,4 +1,4 @@
-package slurm
+package batchsystem
 
 import (
 	"testing"
@@ -22,12 +22,12 @@ func TestExpandContainerArgs(t *testing.T) {
 		"no references":           "no references",
 	}
 	for in, want := range cases {
-		got := expandContainerArgs([]string{in}, env)
+		got := ExpandContainerArgs([]string{in}, env)
 		if len(got) != 1 || got[0] != want {
 			t.Errorf("expand %q = %q, want %q", in, got, want)
 		}
 	}
-	if got := expandContainerArgs(nil, env); got != nil {
+	if got := ExpandContainerArgs(nil, env); got != nil {
 		t.Errorf("nil args must stay nil, got %q", got)
 	}
 }
