@@ -202,7 +202,7 @@ func main() {
 	}
 
 	mutex := http.NewServeMux()
-	system.RegisterRoutes(mutex)
+	batchsystem.RegisterRoutes(mutex, system)
 
 	if strings.HasPrefix(slurmConfig.Socket, "unix://") {
 		// Create a Unix domain socket and listen for incoming connections.
