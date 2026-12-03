@@ -819,82 +819,28 @@ func createEnvFile(Ctx context.Context, config SlurmConfig, podData commonIL.Ret
 		}
 	}
 
-	// Handle envFrom: inject all key-value pairs from referenced Secrets and ConfigMaps.
-	retrievedContainer, err := getRetrievedContainer(&podData, container.Name)
-	if err != nil {
-		log.G(Ctx).Warning("-- Could not find retrieved container for envFrom resolution: ", err)
-	} else {
-		for _, envFrom := range container.EnvFrom {
-			prefix := envFrom.Prefix
-
-			if envFrom.SecretRef != nil {
-				secret, err := getRetrievedSecret(retrievedContainer, envFrom.SecretRef.Name, container.Name, podData.Pod.Name)
-				if err != nil {
-					if envFrom.SecretRef.Optional != nil && *envFrom.SecretRef.Optional {
-						log.G(Ctx).Warning("-- Optional secret not found for envFrom: ", envFrom.SecretRef.Name)
-						continue
-					}
-					log.G(Ctx).Error(err)
-					return nil, nil, err
-				}
-				for k, v := range secret.Data {
-					tmp, ok := envFileLine(Ctx, config.ContainerRuntime, container.Name, prefix+k, string(v))
-					if !ok {
-						continue
-					}
-					envs_data = append(envs_data, tmp)
-					_, err := envfile.WriteString(tmp + "\n")
-					if err != nil {
-						log.G(Ctx).Error(err)
-						return nil, nil, err
-					}
-					log.G(Ctx).Debug("---- Written envfile from secret " + envFrom.SecretRef.Name + " key " + k)
-				}
-			}
-
-			if envFrom.ConfigMapRef != nil {
-				configMap, err := getRetrievedConfigMap(retrievedContainer, envFrom.ConfigMapRef.Name, container.Name, podData.Pod.Name)
-				if err != nil {
-					if envFrom.ConfigMapRef.Optional != nil && *envFrom.ConfigMapRef.Optional {
-						log.G(Ctx).Warning("-- Optional configMap not found for envFrom: ", envFrom.ConfigMapRef.Name)
-						continue
-					}
-					log.G(Ctx).Error(err)
-					return nil, nil, err
-				}
-				for k, v := range configMap.Data {
-					tmp, ok := envFileLine(Ctx, config.ContainerRuntime, container.Name, prefix+k, v)
-					if !ok {
-						continue
-					}
-					envs_data = append(envs_data, tmp)
-					_, err := envfile.WriteString(tmp + "\n")
-					if err != nil {
-						log.G(Ctx).Error(err)
-						return nil, nil, err
-					}
-					log.G(Ctx).Debug("---- Written envfile from configMap " + envFrom.ConfigMapRef.Name + " key " + k)
-				}
-			}
-		}
-	}
-
-	// env goes after envFrom: both runtimes keep the last value of a name, and env takes precedence.
-	for _, envVar := range container.Env {
-		tmp, ok := envFileLine(Ctx, config.ContainerRuntime, container.Name, envVar.Name, envVar.Value)
+	err = batchsystem.VisitContainerEnvironment(&podData, container, func(err error) {
+		log.G(Ctx).Warning("-- envFrom: ", err)
+	}, func(entry batchsystem.EnvironmentEntry) error {
+		tmp, ok := envFileLine(Ctx, config.ContainerRuntime, container.Name, entry.Name, entry.Value)
 		if !ok {
-			continue
+			return nil
 		}
-
 		envs_data = append(envs_data, tmp)
-
 		_, err := envfile.WriteString(tmp + "\n")
 		if err != nil {
-			log.G(Ctx).Error(err)
-			return nil, nil, err
-		} else {
-			log.G(Ctx).Debug("---- Written envfile file " + envfilePath + " line " + tmp)
+			return err
 		}
+		if entry.Source == "" {
+			log.G(Ctx).Debug("---- Written envfile file " + envfilePath + " line " + tmp)
+		} else {
+			log.G(Ctx).Debug("---- Written envfile from " + entry.Source + " key " + entry.Key)
+		}
+		return nil
+	})
+	if err != nil {
+		log.G(Ctx).Error(err)
+		return nil, nil, err
 	}
 
 	if config.ContainerRuntime == "enroot" {

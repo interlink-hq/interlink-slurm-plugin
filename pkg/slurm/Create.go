@@ -13,6 +13,7 @@ import (
 	"github.com/containerd/containerd/log"
 
 	commonIL "github.com/interlink-hq/interlink/pkg/interlink"
+	"github.com/intertwin-eu/interlink-slurm-plugin/pkg/batchsystem"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -332,8 +333,8 @@ func (h *SidecarHandler) renderPod(spanCtx context.Context, data commonIL.Retrie
 		runtime_command_pod = append(runtime_command_pod, ContainerCommand{
 			runtimeCommand:   runtime_command,
 			containerName:    container.Name,
-			containerArgs:    expandContainerArgs(container.Args, container.Env),
-			containerCommand: expandContainerArgs(container.Command, container.Env),
+			containerArgs:    batchsystem.ExpandContainerArgs(container.Args, container.Env),
+			containerCommand: batchsystem.ExpandContainerArgs(container.Command, container.Env),
 			isInitContainer:  isInit,
 			readinessProbes:  readinessProbes,
 			livenessProbes:   livenessProbes,
