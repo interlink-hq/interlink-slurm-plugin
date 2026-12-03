@@ -90,6 +90,9 @@ and you will be able to find the built slurm-sd binary inside the bin directory.
 if the configuration file is correctly set according to your needs. You can find an example one under examples/config/SlurmConfig.yaml.
 Do not forget to set the SLURMCONFIGPATH environment variable to point to your config.
 
+Per aggiungere un nuovo backend batch, consultare la
+[guida di sviluppo per nuovi batch system](docs/docs/tutorial-admins/05-new-batch-system.md).
+
 ### Shared pod scripts
 
 `pkg/batchsystem` provides reusable Bash fragments for pod containers:
