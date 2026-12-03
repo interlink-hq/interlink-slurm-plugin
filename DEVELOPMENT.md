@@ -104,7 +104,5 @@ gang allocations; those responsibilities remain in the backend.
    go vet ./...
    ```
 
-Currently, `cmd/main.go` directly instantiates `slurm.SidecarHandler`: SDK
-support for individual handlers does not add dynamic backend selection by
-itself. Integrate configuration and selection for a new scheduler separately
-in the entrypoint.
+`cmd/main.go` selects Slurm by default, or HTCondor/PBS when `BATCH_SYSTEM` is
+`htcondor`/`pbs`. A new backend must be wired into the entrypoint separately.

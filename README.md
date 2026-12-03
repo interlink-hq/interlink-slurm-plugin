@@ -93,6 +93,69 @@ Do not forget to set the SLURMCONFIGPATH environment variable to point to your c
 To add a new batch backend, see the
 [development guide for new batch systems](DEVELOPMENT.md).
 
+### HTCondor backend
+
+The same binary can run an HTCondor sidecar instead of Slurm:
+
+```bash
+make sidecar
+export BATCH_SYSTEM=htcondor
+export HTCONDORCONFIGPATH=/path/to/HTCondorConfig.yaml
+./bin/slurm-sd
+```
+
+See [HTCondorConfig.yaml](examples/config/HTCondorConfig.yaml) for configuration.
+`DataRootFolder` is a private directory (mode 0700) on the submit host; execute
+nodes do **not** need to share it. HTCondor transfers job scripts, environment
+and volume data into the execute sandbox and transfers output files back at
+job completion. Running container status and logs are read with `condor_tail`;
+live logs are limited to the last 10 MiB. HTCondor CLI tools must be configured
+for the desired pool, and Singularity or Apptainer must be available on execute
+nodes. Protect the scheduler's file-transfer channel and execute sandboxes:
+the transferred inputs can contain secrets.
+For a remote schedd, set `ScheddName` and optionally `CollectorHost`: submission
+uses `condor_submit -remote`, and completed output is retrieved with
+`condor_transfer_data`. An interrupted output retrieval is left for operator
+reconciliation to avoid silently serving incomplete logs or status.
+
+One pod is submitted as one HTCondor job. Init containers run sequentially;
+application containers run concurrently. CPU, memory and NVIDIA GPU limits
+(or requests if limits are absent) determine the allocation; without either,
+each container defaults to one CPU and 128 MiB. Environment variables and
+`envFrom` data supplied by InterLink are supported. ConfigMap, Secret,
+projected ConfigMap, downward API and service-account token, and disk-backed
+emptyDir volumes are supported; other volume types, projected Secrets and
+subPath mounts are rejected. Projected data is a submission-time snapshot,
+not refreshed while a job runs. The backend currently rejects nonempty pod and
+container security contexts, probes, lifecycle hooks, container ports, custom
+working directories, custom job scripts and pod groups. Log follow and
+time-based log filters are not supported. These restrictions are explicit:
+unsupported requests fail rather than running with different semantics.
+
+Resources are requested for the whole job; individual containers are not
+separately limited. The InterLink API must provide referenced `envFrom` data to
+the plugin.
+
+Job IDs and completed logs are stored under the submit directory and survive sidecar
+restarts. An interrupted or ambiguous submission is retained without an ID to
+prevent duplicate jobs; an operator must reconcile it with the scheduler
+before removing its directory and retrying. Do not remove a directory for a
+job that is still running.
+
+### PBS backend
+
+Set `BATCH_SYSTEM=pbs` and `PBSCONFIGPATH` to a
+[PBS configuration](examples/config/PBSConfig.yaml), then run the same binary.
+The backend uses OpenPBS `qsub`, `qdel`, and `qstat -xf -F json`; completed-job
+history must be enabled on the PBS server. `DataRootFolder` must be a private
+directory shared at the same absolute path by the sidecar and compute nodes;
+jobs must be able to access it as the sidecar's UID. PBS requests a single
+`select` chunk with CPU, memory, and, when requested, `ngpus`.
+
+The workload and log-option limitations described for HTCondor also apply to
+PBS. PBS job files and logs stay on the shared filesystem. This configuration
+does not isolate mutually untrusted jobs running as the same UID.
+
 ### Shared pod scripts
 
 `pkg/batchsystem` provides reusable Bash fragments for pod containers:

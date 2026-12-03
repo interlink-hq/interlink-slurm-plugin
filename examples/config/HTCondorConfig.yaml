@@ -1,0 +1,15 @@
+SidecarPort: "4000"
+Socket: ""
+# Absolute, private directory on the submit host.
+DataRootFolder: "/var/lib/interlink/jobs"
+SingularityPath: "apptainer"
+SubmitPath: "condor_submit"
+QueuePath: "condor_q"
+HistoryPath: "condor_history"
+RemovePath: "condor_rm"
+StatusPath: "condor_status"
+TailPath: "condor_tail"
+TransferPath: "condor_transfer_data"
+# Set ScheddName (and optionally CollectorHost) to submit with -remote.
+ScheddName: ""
+CollectorHost: ""
