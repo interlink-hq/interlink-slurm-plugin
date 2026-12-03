@@ -51,8 +51,14 @@ type Operations interface {
 	SystemInfoProvider
 }
 
-// System combines backend initialization and all sidecar HTTP operations.
+// System is the original initialization and route registration contract.
 type System interface {
+	Initializer
+	RegisterRoutes(*http.ServeMux)
+}
+
+// Backend combines initialization and the individual sidecar HTTP operations.
+type Backend interface {
 	Initializer
 	Operations
 }

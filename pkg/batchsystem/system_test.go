@@ -29,7 +29,27 @@ func (fakeSystem) SystemInfoHandler(w http.ResponseWriter, _ *http.Request) {
 	w.Write([]byte("info"))
 }
 
-var _ System = fakeSystem{}
+var _ Backend = fakeSystem{}
+
+type legacySystem struct{}
+
+func (legacySystem) Initialize(context.Context) error { return nil }
+func (legacySystem) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/legacy", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+}
+
+var _ System = legacySystem{}
+
+func TestLegacySystemRegistration(t *testing.T) {
+	var system System = legacySystem{}
+	mux := http.NewServeMux()
+	system.RegisterRoutes(mux)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/legacy", nil))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("got status %d, want %d", rec.Code, http.StatusNoContent)
+	}
+}
 
 func TestRegisterOperations(t *testing.T) {
 	system := fakeSystem{}

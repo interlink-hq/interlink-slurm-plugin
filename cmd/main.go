@@ -187,7 +187,7 @@ func main() {
 
 	log.G(ctx).Debug("Debug level: " + strconv.FormatBool(slurmConfig.VerboseLogging))
 
-	var system batchsystem.System = &slurm.SidecarHandler{
+	var system batchsystem.Backend = &slurm.SidecarHandler{
 		Config: slurmConfig,
 		JIDs:   &JobIDs,
 		Ctx:    ctx,

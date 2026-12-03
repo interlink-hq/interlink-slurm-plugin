@@ -8,6 +8,7 @@ import (
 )
 
 var _ batchsystem.System = (*SidecarHandler)(nil)
+var _ batchsystem.Backend = (*SidecarHandler)(nil)
 
 // Initialize prepares the sidecar's persistent state and starts background
 // gang maintenance when gang scheduling is enabled.
