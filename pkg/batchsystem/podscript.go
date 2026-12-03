@@ -9,7 +9,8 @@ import (
 // BashContainerFunctions is the scheduler-independent part of a pod's job.sh.
 // The caller sets workingPath to the directory for container logs and status
 // files, emits commands with BashContainerCommand, then appends BashContainerWait.
-// Runtime commands are already shell expressions; container arguments are quoted.
+// The helpers require Bash without errexit or nounset. Application statuses
+// are written in launch order during BashContainerWait, not immediately on exit.
 // The workingPath must not contain shell whitespace or glob characters, since
 // the existing Bash helpers expand it unquoted in several places.
 const BashContainerFunctions = `
@@ -105,9 +106,11 @@ highestExitCode=0
 const BashContainerWait = "\nwaitCtns\nendScript\n\n"
 
 // BashContainerCommand renders one init or application container invocation.
-// runtime contains trusted, already-rendered shell fragments; command and args
-// are literal container arguments and are shell-quoted. name is a Kubernetes
-// container name, which must be validated by the caller.
+// runtime contains trusted, already-quoted shell words for a command and its
+// arguments, not shell operators or assignment prefixes. Use an executable
+// such as env or bash -c when those are needed. command and args are literal
+// container arguments and are shell-quoted. name is a Kubernetes container
+// name, which must be validated by the caller.
 func BashContainerCommand(name string, init bool, runtime, command, args []string) string {
 	var b strings.Builder
 	if init {

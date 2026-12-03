@@ -96,10 +96,13 @@ Do not forget to set the SLURMCONFIGPATH environment variable to point to your c
 `BashContainerFunctions`, `BashContainerCommand`, and `BashContainerWait`.
 Backends can compose these into their job scripts to run init containers in
 order, run application containers concurrently, and record logs and exit
-statuses. Set `workingPath` before launching containers; it must not contain
-shell whitespace or glob characters. Container names must be validated, and
-runtime command fragments must be trusted, already-rendered shell expressions.
-Container command and argument values are quoted as literal shell arguments.
+statuses. Use Bash without `errexit` or `nounset`: application statuses are
+written in launch order when waiting for containers, rather than at exit. Set
+`workingPath` before launching containers; it must not contain shell whitespace
+or glob characters. Container names must be validated. Runtime commands are
+trusted, already-quoted shell words, not operators or assignment prefixes; use
+an executable such as `env` or `bash -c` when needed. Container command and
+argument values are quoted as literal shell arguments.
 Scheduler directives, submission, and gang allocation remain backend-specific.
 
 ### :gear: A SLURM config example
