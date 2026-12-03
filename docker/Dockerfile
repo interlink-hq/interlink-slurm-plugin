@@ -20,12 +20,12 @@ FROM ghcr.io/slinkyproject/slurmd:${SLURM_TAG}
 ENV DEBIAN_FRONTEND=noninteractive
 
 # Install runtime dependencies + Apptainer
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends \
+RUN apt-get -o Acquire::Retries=10 update \
+  && apt-get -o Acquire::Retries=10 install -y --no-install-recommends \
     software-properties-common sshpass slirp4netns iproute2 curl ca-certificates \
-  && add-apt-repository -y ppa:apptainer/ppa \
-  && apt-get update \
-  && apt-get install -y --no-install-recommends apptainer \
+  && add-apt-repository -yn ppa:apptainer/ppa \
+  && apt-get -o Acquire::Retries=10 update \
+  && apt-get -o Acquire::Retries=10 install -y --no-install-recommends apptainer \
   && update-ca-certificates \
   && rm -rf /var/lib/apt/lists/*
 
