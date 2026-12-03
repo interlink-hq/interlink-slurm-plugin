@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io/ioutil"
 	"net"
@@ -17,6 +18,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/intertwin-eu/interlink-slurm-plugin/pkg/batchsystem"
+	"github.com/intertwin-eu/interlink-slurm-plugin/pkg/htcondor"
+	"github.com/intertwin-eu/interlink-slurm-plugin/pkg/pbs"
 	"github.com/sirupsen/logrus"
 	"github.com/virtual-kubelet/virtual-kubelet/log"
 	logruslogger "github.com/virtual-kubelet/virtual-kubelet/log/logrus"
@@ -147,6 +150,22 @@ func initProvider(ctx context.Context) (func(context.Context) error, error) {
 	return tracerProvider.Shutdown, nil
 }
 func main() {
+	switch os.Getenv("BATCH_SYSTEM") {
+	case "slurm":
+		runSlurm()
+		return
+	case "htcondor":
+		runHTCondor()
+		return
+	case "pbs":
+		runPBS()
+		return
+	default:
+		panic("BATCH_SYSTEM must be set to slurm, htcondor or pbs")
+	}
+}
+
+func runSlurm() {
 	logger := logrus.StandardLogger()
 
 	slurmConfig, err := slurm.NewSlurmConfig()
@@ -197,41 +216,75 @@ func main() {
 		GangTable: make(map[string]*slurm.GangEntry),
 	}
 
-	if err := system.Initialize(ctx); err != nil {
-		log.G(ctx).Fatal(err)
+	serveBatchBackendWithContext(system, slurmConfig.Socket, slurmConfig.Sidecarport, ctx)
+}
+
+func runHTCondor() {
+	path := os.Getenv("HTCONDORCONFIGPATH")
+	if path == "" {
+		path = "/etc/interlink/HTCondorConfig.yaml"
 	}
+	config, err := htcondor.LoadConfig(path)
+	if err != nil {
+		panic(err)
+	}
+	handler := &htcondor.Handler{Config: config}
+	serveBatchBackend(handler, config.Socket, config.SidecarPort)
+}
 
-	mutex := http.NewServeMux()
-	batchsystem.RegisterRoutes(mutex, system)
+func runPBS() {
+	path := os.Getenv("PBSCONFIGPATH")
+	if path == "" {
+		path = "/etc/interlink/PBSConfig.yaml"
+	}
+	config, err := pbs.LoadConfig(path)
+	if err != nil {
+		panic(err)
+	}
+	handler := &pbs.Handler{Config: config}
+	serveBatchBackend(handler, config.Socket, config.SidecarPort)
+}
 
-	if strings.HasPrefix(slurmConfig.Socket, "unix://") {
-		// Create a Unix domain socket and listen for incoming connections.
-		socket, err := net.Listen("unix", strings.ReplaceAll(slurmConfig.Socket, "unix://", ""))
+func serveBatchBackend(handler batchsystem.Backend, socket, port string) {
+	serveBatchBackendWithContext(handler, socket, port, context.Background())
+}
+
+func serveBatchBackendWithContext(handler batchsystem.Backend, socket, port string, ctx context.Context) {
+	if err := handler.Initialize(ctx); err != nil {
+		panic(err)
+	}
+	mux := http.NewServeMux()
+	batchsystem.RegisterRoutes(mux, handler)
+	var listener net.Listener
+	var err error
+	if strings.HasPrefix(socket, "unix://") {
+		path := strings.TrimPrefix(socket, "unix://")
+		listener, err = net.Listen("unix", path)
 		if err != nil {
 			panic(err)
 		}
-
-		// Cleanup the sockfile.
-		c := make(chan os.Signal, 1)
-		signal.Notify(c, os.Interrupt, syscall.SIGTERM)
-		go func() {
-			<-c
-			os.Remove(strings.ReplaceAll(slurmConfig.Socket, "unix://", ""))
-			os.Exit(1)
-		}()
-		server := http.Server{
-			Handler: mutex,
-		}
-
-		log.G(ctx).Info(socket)
-
-		if err := server.Serve(socket); err != nil {
-			log.G(ctx).Fatal(err)
-		}
+		defer os.Remove(path)
 	} else {
-		err = http.ListenAndServe(":"+slurmConfig.Sidecarport, mutex)
+		listener, err = net.Listen("tcp", ":"+port)
 		if err != nil {
-			log.G(ctx).Fatal(err)
+			panic(err)
 		}
 	}
+	server := &http.Server{Handler: mux}
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			logrus.Error("batch sidecar shutdown: ", err)
+		}
+	}()
+	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		panic(err)
+	}
+	<-shutdownDone
 }

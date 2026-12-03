@@ -6,7 +6,7 @@ FROM golang:1.27 AS build-stage
 WORKDIR /app
 
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -o bin/slurm-sidecar cmd/main.go
+RUN CGO_ENABLED=0 GOOS=linux go build -o bin/interlink-batch-sidecar cmd/main.go
 
 # Copy sackd from the Slinky sackd image (not included in slurmd)
 FROM ghcr.io/slinkyproject/sackd:${SLURM_TAG} AS sackd-source
@@ -48,10 +48,11 @@ RUN chmod 555 /etc/startup.sh
 
 WORKDIR /root
 
-COPY --from=build-stage /app/bin/slurm-sidecar /sidecar/slurm-sidecar
+COPY --from=build-stage /app/bin/interlink-batch-sidecar /sidecar/interlink-batch-sidecar
 
 ENV SLURMCONFIGPATH=/root/SlurmConfig.yaml
+ENV BATCH_SYSTEM=slurm
 
 RUN mkdir -p /cvmfs/grid.cern.ch/etc/grid-security
 
-ENTRYPOINT ["/bin/sh", "-c", "/etc/startup.sh && SHARED_FS=true /sidecar/slurm-sidecar "]
+ENTRYPOINT ["/bin/sh", "-c", "/etc/startup.sh && SHARED_FS=true /sidecar/interlink-batch-sidecar "]

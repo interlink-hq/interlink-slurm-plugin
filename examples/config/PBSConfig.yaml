@@ -1,0 +1,9 @@
+SidecarPort: "4000"
+Socket: ""
+# Absolute, private directory shared with execute nodes under the same UID.
+DataRootFolder: "/shared/interlink/jobs"
+SingularityPath: "apptainer"
+QsubPath: "qsub"
+QstatPath: "qstat"
+QdelPath: "qdel"
+Queue: ""

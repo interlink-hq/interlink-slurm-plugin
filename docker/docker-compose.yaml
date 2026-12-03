@@ -1,7 +1,7 @@
 version: '3.7'
 services:
-  slurm-sidecar:
-    container_name: slurm-sidecar
+  batch-sidecar:
+    container_name: batch-sidecar
     build:
       context: ../
       dockerfile: docker/Dockerfile
@@ -17,6 +17,7 @@ services:
       source: ../examples/config/SlurmConfig.yaml
       target: /root/SlurmConfig.yaml
     environment:
+      - BATCH_SYSTEM=slurm
       - SLURMCONFIGPATH=/root/SlurmConfig.yaml
       - SHARED_FS=true
     # healthcheck:

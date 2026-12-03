@@ -80,7 +80,7 @@ kubectl get nodes
 echo ""
 echo "=== Building SLURM plugin Docker image ==="
 docker build -f "${PROJECT_ROOT}/docker/Dockerfile" \
-  -t interlink-slurm-plugin:local "${PROJECT_ROOT}" \
+  -t interlink-batch-plugin:local "${PROJECT_ROOT}" \
   2>&1 | tee "${TEST_DIR}/build-plugin.log"
 echo "✓ SLURM plugin image built"
 
@@ -166,8 +166,9 @@ docker run -d --name interlink-plugin \
   --privileged \
   -v "${TEST_DIR}/plugin-config.yaml:/etc/interlink/InterLinkConfig.yaml:ro" \
   -e SHARED_FS=true \
+  -e BATCH_SYSTEM=slurm \
   -e SLURMCONFIGPATH=/etc/interlink/InterLinkConfig.yaml \
-  interlink-slurm-plugin:local
+  interlink-batch-plugin:local
 
 sleep 3
 if ! docker ps --filter "name=interlink-plugin" --filter "status=running" | grep -q interlink-plugin; then
