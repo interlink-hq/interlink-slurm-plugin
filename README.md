@@ -90,6 +90,18 @@ and you will be able to find the built slurm-sd binary inside the bin directory.
 if the configuration file is correctly set according to your needs. You can find an example one under examples/config/SlurmConfig.yaml.
 Do not forget to set the SLURMCONFIGPATH environment variable to point to your config.
 
+### Shared pod scripts
+
+`pkg/batchsystem` provides reusable Bash fragments for pod containers:
+`BashContainerFunctions`, `BashContainerCommand`, and `BashContainerWait`.
+Backends can compose these into their job scripts to run init containers in
+order, run application containers concurrently, and record logs and exit
+statuses. Set `workingPath` before launching containers; it must not contain
+shell whitespace or glob characters. Container names must be validated, and
+runtime command fragments must be trusted, already-rendered shell expressions.
+Container command and argument values are quoted as literal shell arguments.
+Scheduler directives, submission, and gang allocation remain backend-specific.
+
 ### :gear: A SLURM config example
 
 ```yaml
