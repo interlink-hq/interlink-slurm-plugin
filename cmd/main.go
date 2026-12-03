@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/intertwin-eu/interlink-slurm-plugin/pkg/batchsystem"
 	"github.com/sirupsen/logrus"
 	"github.com/virtual-kubelet/virtual-kubelet/log"
 	logruslogger "github.com/virtual-kubelet/virtual-kubelet/log/logrus"
@@ -186,7 +187,7 @@ func main() {
 
 	log.G(ctx).Debug("Debug level: " + strconv.FormatBool(slurmConfig.VerboseLogging))
 
-	SidecarAPIs := slurm.SidecarHandler{
+	var system batchsystem.System = &slurm.SidecarHandler{
 		Config: slurmConfig,
 		JIDs:   &JobIDs,
 		Ctx:    ctx,
@@ -196,22 +197,12 @@ func main() {
 		GangTable: make(map[string]*slurm.GangEntry),
 	}
 
-	// Start the background sweeper that abandons timed-out incomplete gangs. Only
-	// meaningful (and only started) when gang scheduling is enabled.
-	if slurmConfig.GangSchedulingEnabled {
-		SidecarAPIs.StartGangSweeper(ctx)
+	if err := system.Initialize(ctx); err != nil {
+		log.G(ctx).Fatal(err)
 	}
 
 	mutex := http.NewServeMux()
-	mutex.HandleFunc("/status", SidecarAPIs.StatusHandler)
-	mutex.HandleFunc("/create", SidecarAPIs.SubmitHandler)
-	mutex.HandleFunc("/createPodGroup", SidecarAPIs.CreatePodGroupHandler)
-	mutex.HandleFunc("/delete", SidecarAPIs.StopHandler)
-	mutex.HandleFunc("/getLogs", SidecarAPIs.GetLogsHandler)
-	mutex.HandleFunc("/system-info", SidecarAPIs.SystemInfoHandler)
-
-	SidecarAPIs.CreateDirectories()
-	SidecarAPIs.LoadJIDs()
+	system.RegisterRoutes(mutex)
 
 	if strings.HasPrefix(slurmConfig.Socket, "unix://") {
 		// Create a Unix domain socket and listen for incoming connections.
