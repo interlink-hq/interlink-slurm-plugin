@@ -151,7 +151,9 @@ func initProvider(ctx context.Context) (func(context.Context) error, error) {
 }
 func main() {
 	switch os.Getenv("BATCH_SYSTEM") {
-	case "", "slurm":
+	case "slurm":
+		runSlurm()
+		return
 	case "htcondor":
 		runHTCondor()
 		return
@@ -159,8 +161,11 @@ func main() {
 		runPBS()
 		return
 	default:
-		panic("BATCH_SYSTEM must be slurm, htcondor or pbs")
+		panic("BATCH_SYSTEM must be set to slurm, htcondor or pbs")
 	}
+}
+
+func runSlurm() {
 	logger := logrus.StandardLogger()
 
 	slurmConfig, err := slurm.NewSlurmConfig()
@@ -211,43 +216,7 @@ func main() {
 		GangTable: make(map[string]*slurm.GangEntry),
 	}
 
-	if err := system.Initialize(ctx); err != nil {
-		log.G(ctx).Fatal(err)
-	}
-
-	mutex := http.NewServeMux()
-	batchsystem.RegisterRoutes(mutex, system)
-
-	if strings.HasPrefix(slurmConfig.Socket, "unix://") {
-		// Create a Unix domain socket and listen for incoming connections.
-		socket, err := net.Listen("unix", strings.ReplaceAll(slurmConfig.Socket, "unix://", ""))
-		if err != nil {
-			panic(err)
-		}
-
-		// Cleanup the sockfile.
-		c := make(chan os.Signal, 1)
-		signal.Notify(c, os.Interrupt, syscall.SIGTERM)
-		go func() {
-			<-c
-			os.Remove(strings.ReplaceAll(slurmConfig.Socket, "unix://", ""))
-			os.Exit(1)
-		}()
-		server := http.Server{
-			Handler: mutex,
-		}
-
-		log.G(ctx).Info(socket)
-
-		if err := server.Serve(socket); err != nil {
-			log.G(ctx).Fatal(err)
-		}
-	} else {
-		err = http.ListenAndServe(":"+slurmConfig.Sidecarport, mutex)
-		if err != nil {
-			log.G(ctx).Fatal(err)
-		}
-	}
+	serveBatchBackendWithContext(system, slurmConfig.Socket, slurmConfig.Sidecarport, ctx)
 }
 
 func runHTCondor() {
@@ -277,7 +246,11 @@ func runPBS() {
 }
 
 func serveBatchBackend(handler batchsystem.Backend, socket, port string) {
-	if err := handler.Initialize(context.Background()); err != nil {
+	serveBatchBackendWithContext(handler, socket, port, context.Background())
+}
+
+func serveBatchBackendWithContext(handler batchsystem.Backend, socket, port string, ctx context.Context) {
+	if err := handler.Initialize(ctx); err != nil {
 		panic(err)
 	}
 	mux := http.NewServeMux()
@@ -298,7 +271,7 @@ func serveBatchBackend(handler batchsystem.Backend, socket, port string) {
 		}
 	}
 	server := &http.Server{Handler: mux}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go func() {
 		<-ctx.Done()

@@ -104,5 +104,8 @@ gang allocations; those responsibilities remain in the backend.
    go vet ./...
    ```
 
-`cmd/main.go` selects Slurm by default, or HTCondor/PBS when `BATCH_SYSTEM` is
-`htcondor`/`pbs`. A new backend must be wired into the entrypoint separately.
+`cmd/main.go` requires `BATCH_SYSTEM` to be set to `slurm`, `htcondor`, or
+`pbs`; there is no implicit provider default. All backends implement the same
+HTTP lifecycle and route registration contract, while scheduler-specific
+configuration and behavior stay in their respective packages. A new backend
+must be wired into the entrypoint and documentation.

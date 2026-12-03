@@ -13,8 +13,8 @@ The project consists of two main components:
 - __A Kubernetes Virtual Node:__ based on the [VirtualKubelet](https://virtual-kubelet.io/) technology.
 Translating request for a kubernetes pod execution into a remote call to the interLink API server.
 - __The interLink API server:__ a modular and pluggable REST server where you can create your own Container manager plugin
-(called sidecars), or use the existing ones: remote docker execution on a remote host, singularity Container on
-a remote SLURM batch system. This repository aims to maintain the SLURM sidecar as a standalone plugin.
+(called sidecars), or use the existing ones: remote Docker execution or container execution through batch schedulers.
+This repository provides Slurm, HTCondor, and PBS sidecars behind one provider-selectable binary.
 
 The project got inspired by the [KNoC](https://github.com/CARV-ICS-FORTH/knoc) and
 [Liqo](https://github.com/liqotech/liqo/tree/master) projects, enhancing that with the implemention a generic API
@@ -69,8 +69,8 @@ Just run:
 cd docker && docker compose up -d
 ```
 
-This way, a docker container with a full SLURM environment will be started. You can find the used SLURM configuration
-in /docker/SlurmConfig.yaml. If you want to update the config after you already started it once, run:
+This starts the Slurm example environment (`BATCH_SYSTEM=slurm`). You can find the Slurm configuration
+in `/docker/SlurmConfig.yaml`. If you want to update the config after you already started it once, run:
 
 ```bash
 docker compose up -d --build --force-recreate
@@ -86,22 +86,35 @@ It is of course possible to use binaries as a standalone application. Just run
 make all
 ```
 
-and you will be able to find the built slurm-sd binary inside the bin directory. Before executing it, remember to check
-if the configuration file is correctly set according to your needs. You can find an example one under examples/config/SlurmConfig.yaml.
-Do not forget to set the SLURMCONFIGPATH environment variable to point to your config.
+and you will find the provider-neutral binary in the `bin` directory. Before executing it, check the configuration for
+the selected backend. Set `BATCH_SYSTEM` explicitly to `slurm`, `htcondor`, or `pbs`, and set
+the corresponding configuration path (`SLURMCONFIGPATH`, `HTCONDORCONFIGPATH`, or `PBSCONFIGPATH`).
+The binary is `bin/interlink-batch-sd`; example configurations are under `examples/config/`.
 
 To add a new batch backend, see the
 [development guide for new batch systems](DEVELOPMENT.md).
 
+### Slurm backend
+
+Select Slurm explicitly with `BATCH_SYSTEM=slurm`. The configuration path defaults
+to `/etc/interlink/SlurmConfig.yaml` and can be overridden with `SLURMCONFIGPATH`.
+
+```bash
+make sidecar
+export BATCH_SYSTEM=slurm
+export SLURMCONFIGPATH=/path/to/SlurmConfig.yaml
+./bin/interlink-batch-sd
+```
+
 ### HTCondor backend
 
-The same binary can run an HTCondor sidecar instead of Slurm:
+Select HTCondor with `BATCH_SYSTEM=htcondor`:
 
 ```bash
 make sidecar
 export BATCH_SYSTEM=htcondor
 export HTCONDORCONFIGPATH=/path/to/HTCondorConfig.yaml
-./bin/slurm-sd
+./bin/interlink-batch-sd
 ```
 
 See [HTCondorConfig.yaml](examples/config/HTCondorConfig.yaml) for configuration.

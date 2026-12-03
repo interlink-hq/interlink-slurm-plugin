@@ -71,6 +71,7 @@ func (m *InterlinkSlurm) Test(ctx context.Context, interlinkVersion string, src 
 			Dockerfile: "docker/Dockerfile",
 		}).
 			WithFile("/etc/interlink/InterLinkConfig.yaml", pluginConfig).
+			WithEnvVariable("BATCH_SYSTEM", "slurm").
 			WithEnvVariable("SLURMCONFIGPATH", "/etc/interlink/InterLinkConfig.yaml").
 			WithEnvVariable("SHARED_FS", "true").
 			WithExposedPort(4000)

@@ -1,7 +1,7 @@
 all: sidecar
 
 sidecar:
-	CGO_ENABLED=0 GOOS=linux go build -o bin/slurm-sd cmd/main.go
+	CGO_ENABLED=0 GOOS=linux go build -o bin/interlink-batch-sd cmd/main.go
 
 unit-test:
 	go test -v ./...
