@@ -91,7 +91,7 @@ if the configuration file is correctly set according to your needs. You can find
 Do not forget to set the SLURMCONFIGPATH environment variable to point to your config.
 
 To add a new batch backend, see the
-[development guide for new batch systems](docs/docs/tutorial-admins/05-new-batch-system.md).
+[development guide for new batch systems](DEVELOPMENT.md).
 
 ### Shared pod scripts
 

@@ -1,7 +1,3 @@
----
-sidebar_position: 5
----
-
 # Development guide for a new batch system
 
 This guide describes how to add a backend for a new scheduler (for example,
@@ -102,7 +98,7 @@ gang allocations; those responsibilities remain in the backend.
 5. Verify the backend with:
 
    ```bash
-   go test ./pkg/batchsystem ./pkg/<nuovo-backend>
+   go test ./pkg/batchsystem ./pkg/<new-backend>
    go test ./...
    go build ./...
    go vet ./...
