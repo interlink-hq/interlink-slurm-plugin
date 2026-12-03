@@ -31,6 +31,9 @@ func ValidateWorkload(data commonIL.RetrievedPodData) error {
 	if pod.Spec.SecurityContext != nil && !reflect.DeepEqual(*pod.Spec.SecurityContext, v1.PodSecurityContext{}) {
 		return fmt.Errorf("pod security context is not supported")
 	}
+	if pod.Spec.HostPID || pod.Spec.HostIPC || (pod.Spec.ShareProcessNamespace != nil && *pod.Spec.ShareProcessNamespace) {
+		return fmt.Errorf("host and shared pod namespaces are not supported")
+	}
 	names := make(map[string]bool)
 	for _, c := range append(append([]v1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...) {
 		if len(validation.IsDNS1123Label(c.Name)) != 0 || c.Image == "" {
@@ -42,8 +45,8 @@ func ValidateWorkload(data commonIL.RetrievedPodData) error {
 		names[c.Name] = true
 		if c.LivenessProbe != nil || c.ReadinessProbe != nil || c.StartupProbe != nil ||
 			c.Lifecycle != nil || (c.SecurityContext != nil && !reflect.DeepEqual(*c.SecurityContext, v1.SecurityContext{})) ||
-			c.WorkingDir != "" || len(c.Ports) != 0 {
-			return fmt.Errorf("container %s uses unsupported probes, lifecycle, security context, working directory or ports", c.Name)
+			c.WorkingDir != "" || len(c.Ports) != 0 || len(c.VolumeDevices) != 0 {
+			return fmt.Errorf("container %s uses unsupported probes, lifecycle, security context, working directory, ports or volume devices", c.Name)
 		}
 		for _, e := range c.Env {
 			if e.ValueFrom != nil {
@@ -154,12 +157,17 @@ func RenderWorkload(data commonIL.RetrievedPodData, dir, runtime string) error {
 			var wrapper strings.Builder
 			wrapper.WriteString("#!/bin/bash\n")
 			var env []v1.EnvVar
+			vars := make(map[string]string)
 			err := VisitContainerEnvironment(&data, c, func(err error) {
 				log.Printf("workload environment: %v", err)
 			}, func(e EnvironmentEntry) error {
 				if !envNamePattern.MatchString(e.Name) || strings.ContainsRune(e.Value, 0) {
 					return fmt.Errorf("invalid environment variable %q", e.Name)
 				}
+				if e.Source == "" {
+					e.Value = expandKubernetesVars(e.Value, vars)
+				}
+				vars[e.Name] = e.Value
 				env = append(env, v1.EnvVar{Name: e.Name, Value: e.Value})
 				for _, prefix := range []string{"APPTAINERENV_", "SINGULARITYENV_"} {
 					wrapper.WriteString("export " + prefix + e.Name + "=" + shellescape.Quote(e.Value) + "\n")
@@ -169,6 +177,10 @@ func RenderWorkload(data commonIL.RetrievedPodData, dir, runtime string) error {
 			if err != nil {
 				return err
 			}
+			wrapper.WriteString("if [ \"${CUDA_VISIBLE_DEVICES+x}\" = x ]; then\n")
+			wrapper.WriteString("  export APPTAINERENV_CUDA_VISIBLE_DEVICES=\"$CUDA_VISIBLE_DEVICES\"\n")
+			wrapper.WriteString("  export SINGULARITYENV_CUDA_VISIBLE_DEVICES=\"$CUDA_VISIBLE_DEVICES\"\n")
+			wrapper.WriteString("fi\n")
 			image := c.Image
 			if strings.ContainsAny(image, "\x00\r\n") || strings.HasPrefix(image, "-") {
 				return fmt.Errorf("invalid image for container %s", c.Name)

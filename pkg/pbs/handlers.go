@@ -91,7 +91,7 @@ func (h *Handler) SubmitHandler(w http.ResponseWriter, r *http.Request) {
 	if resources.GPU > 0 {
 		selectSpec += fmt.Sprintf(":ngpus=%d", resources.GPU)
 	}
-	args := []string{"-S", "/bin/bash", "-l", selectSpec, "-o", filepath.Join(dir, "scheduler.out"), "-e", filepath.Join(dir, "scheduler.err")}
+	args := []string{"-S", "/bin/bash", "-l", "-r", "n", selectSpec, "-o", filepath.Join(dir, "scheduler.out"), "-e", filepath.Join(dir, "scheduler.err")}
 	if h.Config.Queue != "" {
 		args = append(args, "-q", h.Config.Queue)
 	}

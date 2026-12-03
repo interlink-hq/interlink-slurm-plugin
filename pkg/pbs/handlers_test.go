@@ -93,6 +93,9 @@ func TestPBSLifecycle(t *testing.T) {
 	if err != nil || !strings.Contains(string(args), "select=1:ncpus=2:mem=256mb") || !strings.Contains(string(args), "-q\ntest") {
 		t.Fatalf("qsub args: %q %v", args, err)
 	}
+	if !strings.Contains(string(args), "-r\nn\n") {
+		t.Fatalf("qsub did not disable reruns: %q", args)
+	}
 	dir := filepath.Join(h.Config.DataRootFolder, "default", "uid-123")
 	if err := os.WriteFile(filepath.Join(dir, "pod.state"), []byte("start init\nexit init 0\nstart app\n"), 0600); err != nil {
 		t.Fatal(err)

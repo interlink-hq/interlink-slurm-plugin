@@ -273,7 +273,9 @@ func serveBatchBackendWithContext(handler batchsystem.Backend, socket, port stri
 	server := &http.Server{Handler: mux}
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -284,4 +286,5 @@ func serveBatchBackendWithContext(handler batchsystem.Backend, socket, port stri
 	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		panic(err)
 	}
+	<-shutdownDone
 }
