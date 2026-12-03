@@ -27,6 +27,7 @@ import (
 
 	exec "github.com/alexellis/go-execute/pkg/v1"
 	"github.com/containerd/containerd/log"
+	"github.com/intertwin-eu/interlink-slurm-plugin/pkg/batchsystem"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -908,21 +909,7 @@ const gangMarkerFile = "gang.marker"
 // what lets a single failed rank surface as Failed on its own pod while the
 // shared SLURM job (and the other ranks) keep running.
 func readMemberContainerExitCode(path, ctName string) (int32, bool, error) {
-	for _, p := range []string{path + "/run-" + ctName + ".status", path + "/init-" + ctName + ".status"} {
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return 0, false, err
-		}
-		code, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-		if err != nil {
-			return 0, false, fmt.Errorf("parse %s: %w", p, err)
-		}
-		return int32(code), true, nil
-	}
-	return 0, false, nil
+	return batchsystem.ReadContainerExitCode(path, ctName)
 }
 
 // stampJID mirrors handleJidAndPodUid's on-disk bookkeeping for one member so

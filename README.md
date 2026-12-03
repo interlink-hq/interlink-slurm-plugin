@@ -105,6 +105,14 @@ an executable such as `env` or `bash -c` when needed. Container command and
 argument values are quoted as literal shell arguments.
 Scheduler directives, submission, and gang allocation remain backend-specific.
 
+`VisitContainerEnvironment` visits retrieved Secret and ConfigMap `envFrom`
+values followed by explicit environment entries, allowing each container runtime
+to encode them appropriately. `ExpandContainerArgs` applies Kubernetes
+command/argument expansion to literal environment values. ValueFrom references
+must already be resolved upstream. `ReadContainerExitCode` reads the status
+files produced by the shared script helpers without inventing a status for a
+container that has not finished.
+
 ### :gear: A SLURM config example
 
 ```yaml
