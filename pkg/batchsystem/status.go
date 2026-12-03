@@ -17,7 +17,8 @@ func ReadContainerExitCode(path, containerName string) (int32, bool, error) {
 		containerName != filepath.Base(containerName) || strings.ContainsAny(containerName, `/\`) {
 		return 0, false, fmt.Errorf("invalid container name %q", containerName)
 	}
-	for _, p := range []string{filepath.Join(path, "run-"+containerName+".status"), filepath.Join(path, "init-"+containerName+".status")} {
+	name := filepath.Base(containerName)
+	for _, p := range []string{filepath.Join(path, "run-"+name+".status"), filepath.Join(path, "init-"+name+".status")} {
 		raw, err := os.ReadFile(p)
 		if err != nil {
 			if os.IsNotExist(err) {
