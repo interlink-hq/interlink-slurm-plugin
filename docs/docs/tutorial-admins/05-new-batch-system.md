@@ -2,20 +2,20 @@
 sidebar_position: 5
 ---
 
-# Guida di sviluppo per un nuovo batch system
+# Development guide for a new batch system
 
-Questa guida descrive come aggiungere un backend per un nuovo scheduler
-(per esempio PBS o LSF) al plugin. L’obiettivo è condividere il comportamento
-comune dei pod senza nascondere le differenze di submission, allocazione e
-monitoraggio proprie di ogni scheduler.
+This guide describes how to add a backend for a new scheduler (for example,
+PBS or LSF) to the plugin. The goal is to share common pod behavior without
+obscuring scheduler-specific differences in submission, allocation, and
+monitoring.
 
-## Confini tra SDK e backend
+## SDK and backend boundaries
 
-Il package `pkg/batchsystem` contiene interfacce HTTP per le singole operazioni
-e utility riusabili. Il backend traduce le richieste InterLink in operazioni
-dello scheduler e implementa i relativi handler:
+The `pkg/batchsystem` package provides per-operation HTTP interfaces and
+reusable utilities. The backend translates InterLink requests into scheduler
+operations and implements the corresponding handlers:
 
-| Interfaccia | Endpoint |
+| Interface | Endpoint |
 | --- | --- |
 | `batchsystem.Creator` | `/create` |
 | `batchsystem.PodGroupCreator` | `/createPodGroup` |
@@ -23,85 +23,83 @@ dello scheduler e implementa i relativi handler:
 | `batchsystem.StatusProvider` | `/status` |
 | `batchsystem.LogProvider` | `/getLogs` |
 | `batchsystem.SystemInfoProvider` | `/system-info` |
-| `batchsystem.Initializer` | inizializzazione del backend |
+| `batchsystem.Initializer` | backend initialization |
 
-`batchsystem.Operations` combina gli handler HTTP; `batchsystem.Backend`
-aggiunge l’inizializzazione. `batchsystem.System` è l’interfaccia precedente,
-che richiede `Initialize` e `RegisterRoutes`. Per montare un backend composto
-dagli handler per-operazione si possono usare `batchsystem.RegisterRoutes` o
-le funzioni di registrazione individuali.
+`batchsystem.Operations` combines the HTTP handlers, and
+`batchsystem.Backend` adds initialization. `batchsystem.System` is the
+previous interface, requiring `Initialize` and `RegisterRoutes`. To register a
+backend built from per-operation handlers, use `batchsystem.RegisterRoutes` or
+the individual registration functions.
 
-Un backend deve conservare le proprie responsabilità di scheduler:
+A backend should retain its scheduler-specific responsibilities:
 
-- invio e cancellazione dei job e interpretazione delle risposte del comando;
-- traduzione di CPU, memoria, GPU, code, partizioni e vincoli;
-- identificazione del nodo e aggiornamento dello stato dai dati dello scheduler;
-- semantica delle allocazioni multi-nodo e degli eventuali gruppi di pod.
+- job submission and cancellation, and interpreting command responses;
+- translating CPU, memory, GPU, queues, partitions, and constraints;
+- identifying nodes and updating status from scheduler data;
+- multi-node allocation semantics and any pod-group behavior.
 
-La registrazione per-operazione non richiede di spostare queste logiche
-all’interno dell’SDK. La route `/createPodGroup` implementa la creazione in una
-sola richiesta di un gruppo completo; `/create` può invece ricevere i membri
-uno alla volta. Un backend che non supporta la creazione per gruppi deve
-rispondere in modo esplicito, non simulare una submission atomica.
+Per-operation registration does not require moving this logic into the SDK.
+The `/createPodGroup` route handles creation of a complete group in one
+request, while `/create` can receive members one at a time. A backend that
+does not support pod-group creation should report that explicitly rather than
+simulate an atomic submission.
 
-## Utility condivise
+## Shared utilities
 
-### Comandi e argomenti Kubernetes
+### Kubernetes commands and arguments
 
-`batchsystem.ExpandContainerArgs(args, env)` applica la sostituzione
-Kubernetes `$(VAR)` e `$$` a `command` e `args`. I riferimenti a variabili non
-risolti restano invariati. I valori `ValueFrom` devono essere già stati
-risolti dal chiamante.
+`batchsystem.ExpandContainerArgs(args, env)` applies Kubernetes `$(VAR)` and
+`$$` substitution to `command` and `args`. Unresolved variable references are
+left unchanged. `ValueFrom` values must already have been resolved by the
+caller.
 
-### Ambiente del container
+### Container environment
 
-`batchsystem.VisitContainerEnvironment(data, container, warn, visit)` visita le
-variabili `envFrom` (Secret e ConfigMap) nell’ordine dichiarato, poi le
-variabili `env`. Questo conserva la precedenza Kubernetes: un `env` esplicito
-può sovrascrivere una variabile omonima proveniente da `envFrom`. Il backend
-fornisce `visit` per codificare e scrivere ogni voce nel formato richiesto dal
-runtime; usa `warn` per ricevere avvisi su sorgenti opzionali mancanti o dati
-non disponibili. Gli errori delle sorgenti obbligatorie e del callback vengono
-restituiti.
+`batchsystem.VisitContainerEnvironment(data, container, warn, visit)` visits
+`envFrom` variables (Secrets and ConfigMaps) in their declared order, followed
+by `env` variables. This preserves Kubernetes precedence: an explicit `env`
+entry can override a variable with the same name from `envFrom`. The backend
+provides `visit` to encode and write each entry in the format required by the
+runtime; use `warn` to receive warnings about missing optional sources or
+unavailable data. Errors from required sources and the callback are returned.
 
-### Script Bash per i container
+### Bash scripts for containers
 
-Per un backend basato su script Bash, `batchsystem.BashContainerFunctions`
-definisce il ciclo di vita comune dei container, `BashContainerCommand`
-compone il comando e `BashContainerWait` attende i processi e determina
-l’exit status aggregato. Impostare `workingPath` prima di usare i frammenti.
+For a backend based on Bash scripts, `batchsystem.BashContainerFunctions`
+defines the common container lifecycle, `BashContainerCommand` composes the
+command, and `BashContainerWait` waits for processes and determines the
+aggregate exit status. Set `workingPath` before using these fragments.
 
-Questi helper richiedono Bash senza `errexit` o `nounset`; scrivono gli status
-delle applicazioni durante l’attesa in ordine di avvio. Il percorso di lavoro
-non deve contenere spazi o caratteri glob. Validare i nomi dei container.
-I token runtime passati a `BashContainerCommand` devono essere parole shell
-fidate e già quotate, non operatori o assegnazioni; usare un eseguibile come
-`env` o `bash -c` quando servono. I valori Kubernetes di `command` e `args`
-sono quotati come argomenti letterali.
+These helpers require Bash without `errexit` or `nounset`; they write
+application status files while waiting, in launch order. The working path must
+not contain whitespace or glob characters. Validate container names. Runtime
+tokens passed to `BashContainerCommand` must be trusted, already-quoted shell
+words, not operators or assignments; use an executable such as `env` or
+`bash -c` when those are needed. Kubernetes `command` and `args` values are
+quoted as literal arguments.
 
-I file status prodotti dagli helper possono essere letti con
-`batchsystem.ReadContainerExitCode(path, containerName)`. Se nessun file è
-presente, la funzione restituisce `found=false` senza crearne uno.
+Status files produced by these helpers can be read with
+`batchsystem.ReadContainerExitCode(path, containerName)`. If no file is
+present, the function returns `found=false` without creating one.
 
-Gli helper non generano direttive dello scheduler, non inviano job e non
-implementano allocazioni gang: queste funzionalità restano nel backend.
+The helpers do not generate scheduler directives, submit jobs, or implement
+gang allocations; those responsibilities remain in the backend.
 
-## Integrazione e verifica
+## Integration and verification
 
-1. Implementare `Initialize(context.Context)` per preparare directory,
-   persistenza e risorse condivise. Restituire gli errori di inizializzazione.
-2. Implementare gli handler delle operazioni supportate e registrare le route
-   con `batchsystem.RegisterCreate`, `RegisterStatus`, `RegisterDelete` e le
-   altre funzioni necessarie. Usare `batchsystem.RegisterRoutes` quando il
-   backend implementa tutte le interfacce `Operations`.
-3. Tenere stato e identificativi dei job nel backend; garantire che creazione,
-   status, log e cancellazione usino lo stesso mapping persistente, compreso
-   dopo un riavvio.
-4. Aggiungere test unitari per ogni route supportata, inclusi errori di
-   submission, status di job terminati, log mancanti e richieste ripetute.
-   Per i gruppi, verificare che una richiesta completa produca una sola
-   allocazione e che `/create` incrementale non sottometta prima del quorum.
-5. Verificare il backend con:
+1. Implement `Initialize(context.Context)` to prepare directories, persistence,
+   and shared resources. Return initialization errors to the caller.
+2. Implement handlers for the supported operations and register routes with
+   `batchsystem.RegisterCreate`, `RegisterStatus`, `RegisterDelete`, and any
+   other required functions. Use `batchsystem.RegisterRoutes` when the backend
+   implements all `Operations` interfaces.
+3. Keep job state and identifiers in the backend. Ensure create, status, logs,
+   and delete use the same persistent mapping, including across restarts.
+4. Add unit tests for every supported route, including submission failures,
+   completed-job status, missing logs, and repeated requests. For pod groups,
+   verify that a complete request results in one allocation and that
+   incremental `/create` requests do not submit before the quorum is reached.
+5. Verify the backend with:
 
    ```bash
    go test ./pkg/batchsystem ./pkg/<nuovo-backend>
@@ -110,7 +108,7 @@ implementano allocazioni gang: queste funzionalità restano nel backend.
    go vet ./...
    ```
 
-Al momento `cmd/main.go` istanzia direttamente `slurm.SidecarHandler`: il
-supporto SDK per i singoli handler non aggiunge da solo selezione dinamica del
-backend. La configurazione e la selezione del nuovo scheduler vanno integrate
-separatamente nell’entrypoint.
+Currently, `cmd/main.go` directly instantiates `slurm.SidecarHandler`: SDK
+support for individual handlers does not add dynamic backend selection by
+itself. Integrate configuration and selection for a new scheduler separately
+in the entrypoint.
