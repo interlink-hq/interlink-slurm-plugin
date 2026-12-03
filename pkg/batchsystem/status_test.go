@@ -35,7 +35,23 @@ func TestReadContainerExitCodeReadError(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "run-main.status"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+
 	if _, found, err := ReadContainerExitCode(dir, "main"); err == nil || found {
 		t.Fatalf("got found=%v, err=%v; want read error", found, err)
+	}
+}
+
+func TestReadContainerExitCodeRejectsInvalidInput(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"", ".", "..", "../other", "x/y", `x\y`} {
+		if _, found, err := ReadContainerExitCode(dir, name); err == nil || found {
+			t.Errorf("name %q: found=%v err=%v, want invalid name error", name, found, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "run-main.status"), []byte("2147483648"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := ReadContainerExitCode(dir, "main"); err == nil || found {
+		t.Errorf("out-of-range status: found=%v err=%v, want parse error", found, err)
 	}
 }

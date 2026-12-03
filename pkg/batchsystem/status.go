@@ -3,16 +3,21 @@ package batchsystem
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
 
 // ReadContainerExitCode reads the status files written by BashContainerFunctions.
 // It returns found=false without writing a file when neither status exists.
-// Application status takes precedence over init status. Callers must validate
-// the container name before using it as part of a path.
+// Application status takes precedence over init status. Container names must be
+// a single non-empty path component.
 func ReadContainerExitCode(path, containerName string) (int32, bool, error) {
-	for _, p := range []string{path + "/run-" + containerName + ".status", path + "/init-" + containerName + ".status"} {
+	if containerName == "" || containerName == "." || containerName == ".." ||
+		containerName != filepath.Base(containerName) || strings.ContainsAny(containerName, `/\`) {
+		return 0, false, fmt.Errorf("invalid container name %q", containerName)
+	}
+	for _, p := range []string{filepath.Join(path, "run-"+containerName+".status"), filepath.Join(path, "init-"+containerName+".status")} {
 		raw, err := os.ReadFile(p)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -20,7 +25,7 @@ func ReadContainerExitCode(path, containerName string) (int32, bool, error) {
 			}
 			return 0, false, err
 		}
-		code, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+		code, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 32)
 		if err != nil {
 			return 0, false, fmt.Errorf("parse %s: %w", p, err)
 		}
