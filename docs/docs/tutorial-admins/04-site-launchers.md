@@ -90,7 +90,13 @@ head's `slurm-job.vk.io/pre-exec` in the batch script before the function; a lar
 with a launcher runs no pre-exec. Without `interlink.eu/launcher`, each pod runs its own
 command on its own node (rank i on the i-th node of the allocation), with `RANK`,
 `WORLD_SIZE`, `MASTER_ADDR` and `MASTER_PORT` set; the head's
-`slurm-job.vk.io/pre-exec` runs in the head's rank only. By default the head drives the
+`slurm-job.vk.io/pre-exec` runs in the head's rank only. `MASTER_PORT` is
+`20000 + SLURM_JOB_ID % 10000`, so that gangs sharing a node collide only when their
+job IDs differ by a multiple of 10000, except
+for a Ray cluster (pods labelled `ray.io/node-type`), which gets Ray's `6379`, so
+two Ray clusters still collide on one node.
+`RAY_ADDRESS` is `$MASTER_ADDR:$MASTER_PORT`.
+By default the head drives the
 gang: the other ranks start once it listens on `MASTER_PORT` (or after two minutes) and are
 stopped when it ends, and its exit code is the gang's, also on the pods of the stopped
 ranks. With `interlink.eu/gang-end: all` on the head, every rank starts at once and runs its
@@ -105,7 +111,8 @@ The plugin exports, for the function:
 | `GANG_NNODES` | number of nodes |
 | `GANG_HEAD_NODE` | the head's host (the batch node) |
 | `GANG_GPUS_PER_NODE` | GPUs per node, from `--gres=gpu:N` or `--gpus-per-node` |
-| `MASTER_ADDR`, `MASTER_PORT` | the head's address and a coordination port |
+| `MASTER_ADDR`, `MASTER_PORT` | the head's address and the job's coordination port (see above) |
+| `RAY_ADDRESS` | `$MASTER_ADDR:$MASTER_PORT`, where a launcher starts a Ray head |
 | `GANG_CONTAINER` | the head pod's container exec prefix (runtime options and image), to use unquoted |
 | `GANG_LOG_DIR` | rank i's log, shown as pod i's log, is `$GANG_LOG_DIR/rank-<i>.out`; whatever the function prints itself goes to rank 0 |
 | `INTERLINK_SOCKET_DIR` | the head pod's socket directory, when the site has one |

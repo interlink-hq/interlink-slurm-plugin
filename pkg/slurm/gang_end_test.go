@@ -11,7 +11,8 @@ import (
 )
 
 // gangEndFakeSrun runs `srun [options] <command>` on the local host, with the
-// command's output in the files that -o and -e name.
+// variables of --export set and the command's output in the files that -o and
+// -e name.
 const gangEndFakeSrun = `#!/bin/bash
 out= err=
 while [ $# -gt 0 ]; do
@@ -19,6 +20,7 @@ while [ $# -gt 0 ]; do
     -o) out=$2; shift 2 ;;
     -e) err=$2; shift 2 ;;
     -w) shift 2 ;;
+    --export=*) IFS=, read -ra kv <<<"${1#--export=}"; for v in "${kv[@]}"; do [ "$v" = ALL ] || export "$v"; done; shift ;;
     -*) shift ;;
     *) break ;;
   esac
@@ -41,6 +43,12 @@ func skipWithoutBash(t *testing.T) {
 // readiness barrier would take two minutes) and body gives each member's job.sh.
 func runGangLocally(t *testing.T, dataRoot string, entry *GangEntry, ordered []*BufferedMember, body map[*BufferedMember]string) ([]byte, error) {
 	t.Helper()
+	return runGangLocallyWith(t, SlurmConfig{BashPath: testBashPath, DataRootFolder: dataRoot}, entry, ordered, body)
+}
+
+// runGangLocallyWith is runGangLocally with the plugin config given, e.g. a site file.
+func runGangLocallyWith(t *testing.T, config SlurmConfig, entry *GangEntry, ordered []*BufferedMember, body map[*BufferedMember]string) ([]byte, error) {
+	t.Helper()
 	for m, s := range body {
 		if err := os.WriteFile(filepath.Join(m.WorkDir, "job.sh"), []byte("#!/bin/bash\n"+s), 0o755); err != nil { //nolint:gosec // a fake executable
 			t.Fatal(err)
@@ -57,12 +65,15 @@ func runGangLocally(t *testing.T, dataRoot string, entry *GangEntry, ordered []*
 			t.Fatal(err)
 		}
 	}
-	path, err := produceGangSLURMScript(context.Background(), SlurmConfig{BashPath: testBashPath, DataRootFolder: dataRoot}, entry, ordered)
+	path, err := produceGangSLURMScript(context.Background(), config, entry, ordered)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("bash", path)
 	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "SLURM_JOB_NODELIST=n[0-1]")
+	if _, ok := os.LookupEnv("SLURM_JOB_ID"); !ok {
+		cmd.Env = append(cmd.Env, "SLURM_JOB_ID=1")
+	}
 	return cmd.CombinedOutput()
 }
 

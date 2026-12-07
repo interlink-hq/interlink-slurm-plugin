@@ -25,7 +25,7 @@ const (
 	testGangContainer    = "main"
 )
 
-// testRay is a launcher the test site does not define.
+// testRay is a launcher name that testSite does not define.
 const testRay = "ray"
 
 // testSite is a site file with a top level and two launchers, mpi marked for one
