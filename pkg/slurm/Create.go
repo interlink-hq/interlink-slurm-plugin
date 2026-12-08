@@ -271,7 +271,11 @@ func (h *SidecarHandler) renderPod(spanCtx context.Context, data commonIL.Retrie
 		}
 
 		// prepareEnvs creates a file in the working directory, that must exist. This is created at prepareMounts.
-		envs := prepareEnvs(spanCtx, h.Config, data, container, workDir)
+		envs, err := prepareEnvs(spanCtx, h.Config, data, container, workDir)
+		if err != nil {
+			os.RemoveAll(filesPath)
+			return fail(http.StatusInternalServerError, err)
+		}
 		image = prepareImage(spanCtx, h.Config, metadata, container.Image)
 		commstr1 := prepareRuntimeCommand(h.Config, container, metadata)
 		log.G(h.Ctx).Debug("-- Appending all commands together...")
@@ -398,7 +402,7 @@ func (h *SidecarHandler) renderPod(spanCtx context.Context, data commonIL.Retrie
 		}
 	} else {
 
-		pathFile, err := os.Create(workDir + "/jobScript.sh")
+		pathFile, err := createFile(workDir + "/jobScript.sh")
 		if err != nil {
 			log.G(h.Ctx).Error("Unable to create file ", workDir, "/jobScript.sh")
 			log.G(h.Ctx).Error(err)
@@ -421,6 +425,10 @@ func (h *SidecarHandler) renderPod(spanCtx context.Context, data commonIL.Retrie
 			log.G(h.Ctx).Error(err)
 			span.AddEvent("Failed to submit the SLURM Job")
 			//os.RemoveAll(filesPath)
+			return fail(http.StatusInternalServerError, err)
+		}
+		if err := closeJobFile(pathFile); err != nil {
+			log.G(h.Ctx).Error("Unable to close file ", workDir, "/jobScript.sh: ", err)
 			return fail(http.StatusInternalServerError, err)
 		}
 		runtime_command_pod := append([]ContainerCommand{}, ContainerCommand{
