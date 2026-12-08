@@ -106,3 +106,20 @@ func resetStatusCache() {
 	defer accountCheckMu.Unlock()
 	lastAccountCheck = time.Time{}
 }
+
+// reportedTerminated reports whether the last status read of the pod has the
+// container terminated.
+func reportedTerminated(podUID, container string) bool {
+	statusCacheMu.Lock()
+	defer statusCacheMu.Unlock()
+	entry, ok := statusCache[podUID]
+	if !ok {
+		return false
+	}
+	for _, c := range entry.status.Containers {
+		if c.Name == container {
+			return c.State.Terminated != nil
+		}
+	}
+	return false
+}

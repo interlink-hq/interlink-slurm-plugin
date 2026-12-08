@@ -1810,14 +1810,10 @@ func handleJidAndPodUid(Ctx context.Context, pod v1.Pod, JIDs *map[string]*JidSt
 		return "", err
 	}
 
-	// If the job uses a custom working directory, persist it so it can be
-	// recovered across sidecar restarts (see LoadJIDs).
+	// A custom working directory is already in WorkDir.path, written by
+	// renderPod, for LoadJIDs after a sidecar restart.
 	if workDir != filesPath {
 		(*JIDs)[string(pod.UID)].WorkDir = workDir
-		if err := os.WriteFile(filesPath+"/WorkDir.path", []byte(workDir), 0o644); err != nil {
-			log.G(Ctx).Error("Can't write WorkDir.path: ", err)
-			return "", err
-		}
 	}
 
 	return (*JIDs)[string(pod.UID)].JID, nil

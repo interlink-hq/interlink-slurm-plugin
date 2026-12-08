@@ -1,7 +1,6 @@
 package slurm
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,7 +22,42 @@ import (
 	trace "go.opentelemetry.io/otel/trace"
 )
 
+// followPollInterval is how long a followed log waits before reading again.
+var followPollInterval = 4 * time.Second
+
+// followChunk is the most a followed log reads and sends at once, so that a large
+// append costs a follower no more memory than this.
+var followChunk = 64 << 10
+
+// followReadRetries is how many reads in a row may fail before a followed log
+// gives up. A network filesystem such as rclone can fail a read of a file the
+// job is writing on another host; the next read usually works.
+const followReadRetries = 5
+
+// openLog opens a followed log. A variable so that tests can make it fail.
+var openLog = os.Open
+
+// hasJob reports whether the pod has a job. It reads h.JIDs under GangMu, as
+// StopHandler does, so that a poll does not read the map while a delete or a
+// gang submit writes it. A poll can wait behind a gang submit.
+func (h *SidecarHandler) hasJob(ctx context.Context, podUID string) bool {
+	h.GangMu.Lock()
+	defer h.GangMu.Unlock()
+	return checkIfJidExists(ctx, h.JIDs, podUID)
+}
+
+// containerEnded reports whether a followed container has nothing more to write:
+// it wrote its status file, or the last status read reported it terminated, as for
+// a job cancelled, timed out or killed before the container could write the file.
+func containerEnded(podUID, container, statusPath string) bool {
+	if _, err := os.Stat(statusPath); err == nil { //nolint:gosec // the pod's files, as GetLogsHandler reads them
+		return true
+	}
+	return reportedTerminated(podUID, container)
+}
+
 // Logs in follow mode (get logs until the death of the container) with "kubectl -f".
+// A positive req.Opts.LimitBytes is how many bytes it may still send.
 func (h *SidecarHandler) GetLogsFollowMode(
 	spanCtx context.Context,
 	podUid string,
@@ -41,111 +75,146 @@ func (h *SidecarHandler) GetLogsFollowMode(
 	containerOutputLastOffset := len(containerOutput)
 	sessionContextMessage := GetSessionContextMessage(sessionContext)
 	log.G(h.Ctx).Debug(sessionContextMessage, "Check container status", containerStatusPath, " with current length/offset: ", containerOutputLastOffset)
+	// As a kubelet does, a follow with LimitBytes stops once that many bytes are
+	// sent: req.Opts.LimitBytes is what GetLogsHandler's answer left of the limit.
+	remaining := -1
+	if req.Opts.LimitBytes > 0 {
+		remaining = req.Opts.LimitBytes
+	}
 
-	var containerOutputFd *os.File
-	var err error
+	// /create makes the pod's directories before its job, also for a gang member
+	// it buffers, and /delete removes at least one of them: a pod without a job
+	// and without one of them was deleted.
+	podDirs := []string{path, h.Config.DataRootFolder + req.Namespace + "-" + podUid}
+	hadJob := false
 	for {
-		containerOutputFd, err = os.Open(containerOutputPath)
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				// Case the file does not exist yet, we loop until it exist.
-				notFoundMsg := sessionContextMessage + "Cannot open in follow mode the container logs " + containerOutputPath + " because it does not exist yet, sleeping before retrying..."
-				log.G(h.Ctx).Debug(notFoundMsg)
-				// Warning: if we don't write anything to body before 30s, there will be a timeout in VK to API DoReq(), thus we send an informational message that the log is not ready.
-				w.Write([]byte(notFoundMsg))
-				// Flush otherwise it will be as if nothing was written.
-				if f, ok := w.(http.Flusher); ok {
-					log.G(h.Ctx).Debug(sessionContextMessage, "wrote file not found yet, now flushing this message...")
-					f.Flush()
-				} else {
-					log.G(h.Ctx).Error(sessionContextMessage, "wrote file not found but could not flush because server does not support Flusher.")
-				}
-				time.Sleep(4 * time.Second)
-				continue
-			} else {
-				// Case unknown error.
-				errWithContext := fmt.Errorf(sessionContextMessage+"could not open file to follow logs at %s error type: %s error: %w", containerOutputPath, fmt.Sprintf("%#v", err), err)
-				log.G(h.Ctx).Error(errWithContext)
-				w.Write([]byte(errWithContext.Error()))
+		_, err := os.Stat(containerOutputPath) //nolint:gosec // the pod's files, as GetLogsHandler reads them
+		if err == nil {
+			log.G(h.Ctx).Debug(sessionContextMessage, "found for follow mode the container logs ", containerOutputPath)
+			break
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			// Case unknown error.
+			return fmt.Errorf(sessionContextMessage+"could not open file to follow logs at %s error type: %s error: %w", containerOutputPath, fmt.Sprintf("%#v", err), err)
+		}
+		// A container that ended, a pod deleted or a caller gone before the log
+		// appeared leaves nothing to follow.
+		hasJob := h.hasJob(spanCtx, podUid)
+		deleted := hadJob && !hasJob
+		for _, dir := range podDirs {
+			if _, dirErr := os.Stat(dir); !hasJob && errors.Is(dirErr, fs.ErrNotExist) { //nolint:gosec // the pod's own directories
+				deleted = true
+			}
+		}
+		if deleted || containerEnded(podUid, req.ContainerName, containerStatusPath) || r.Context().Err() != nil {
+			log.G(h.Ctx).Info(sessionContextMessage, "Container ended before its log ", containerOutputPath, " appeared, exiting following mode...")
+			return nil
+		}
+		hadJob = hadJob || hasJob
+		// Case the file does not exist yet, we loop until it exist. Nothing is written
+		// meanwhile: the headers are already sent, so the request does not time out.
+		log.G(h.Ctx).Debug(sessionContextMessage, "Cannot open in follow mode the container logs ", containerOutputPath, " because it does not exist yet, sleeping before retrying...")
+		time.Sleep(followPollInterval)
+	}
+
+	// Looping until we get end of job. The file is opened again at every read, at
+	// the offset reached so far: on a network filesystem such as rclone an open
+	// handle may never see what the job appends from another host.
+	offset := int64(containerOutputLastOffset)
+	isContainerDead := false
+	failedReads := 0
+	for {
+		want := followChunk
+		if remaining >= 0 && remaining < want {
+			want = remaining
+		}
+		data, next, errRead := readLogFrom(containerOutputPath, offset, int64(want))
+		n := len(data)
+		if n > 0 {
+			if _, err := w.Write(data); err != nil {
 				return err
 			}
 		}
-		// File exist.
-		log.G(h.Ctx).Debug(sessionContextMessage, "opened for follow mode the container logs ", containerOutputPath)
-		break
-	}
-	defer containerOutputFd.Close()
-
-	// We follow only from after what is already read.
-	_, err = containerOutputFd.Seek(int64(containerOutputLastOffset), 0)
-	if err != nil {
-		errWithContext := fmt.Errorf(sessionContextMessage+"error during Seek() of GetLogsFollowMode() in GetLogsHandler of file %s offset %d type: %s %w", containerOutputPath, containerOutputLastOffset, fmt.Sprintf("%#v", err), err)
-		w.Write([]byte(errWithContext.Error()))
-		return errWithContext
-	}
-
-	containerOutputReader := bufio.NewReader(containerOutputFd)
-
-	bufferBytes := make([]byte, 4096)
-
-	// Looping until we get end of job.
-	// TODO: handle the Ctrl+C of kubectl logs.
-	var isContainerDead bool = false
-	for {
-		n, errRead := containerOutputReader.Read(bufferBytes)
-		if errRead != nil && errRead != io.EOF {
-			// Error during read.
-			h.logErrorVerbose(sessionContextMessage+"error doing Read() of GetLogsFollowMode", h.Ctx, w, errRead)
-			return errRead
+		offset = next
+		if remaining >= 0 {
+			remaining -= n
 		}
-		// Write ASAP what we could read of it.
-		_, err = w.Write(bufferBytes[:n])
-		if err != nil {
-			h.logErrorVerbose(sessionContextMessage+"error doing Write() of GetLogsFollowMode", h.Ctx, w, err)
-			return err
+		if errRead != nil {
+			// Nothing is written to the stream: it is the job's log. A failed read is
+			// tried again from the offset reached, which counts only copied bytes.
+			failedReads++
+			log.G(h.Ctx).Warning(sessionContextMessage, "reading the log in GetLogsFollowMode (", failedReads, " in a row): ", errRead)
+			if failedReads >= followReadRetries || r.Context().Err() != nil {
+				return errRead
+			}
+			time.Sleep(followPollInterval)
+			continue
 		}
-
+		failedReads = 0
 		// Flush otherwise it will take time to appear in kubectl logs.
 		if f, ok := w.(http.Flusher); ok {
-			log.G(h.Ctx).Debug(sessionContextMessage, "wrote some logs, now flushing...")
 			f.Flush()
 		} else {
 			log.G(h.Ctx).Error(sessionContextMessage, "wrote some logs but could not flush because server does not support Flusher.")
 		}
-
-		if errRead != nil {
-			if errRead == io.EOF {
-				// Nothing more to read, but in follow mode, is the container still alive?
-				if isContainerDead {
-					// Container already marked as dead, and we tried to get logs one last time. Exiting the loop.
-					log.G(h.Ctx).Info(sessionContextMessage, "Container was found dead and no more logs are found at this step, exiting following mode...")
-					break
-				}
-				// Checking if container is dead (meaning the job ID is not in context anymore, OR if the status file exist).
-				if !checkIfJidExists(spanCtx, (h.JIDs), podUid) {
-					// The JID disappeared, so the container is dead, probably from a POD delete request. Trying to get the latest log one last time.
-					// Because the moment we found this, there might be some more logs to read.
-					isContainerDead = true
-					log.G(h.Ctx).Info(sessionContextMessage, "Container is found dead thanks to missing JID, reading last logs...")
-				} else if _, err := os.Stat(containerStatusPath); errors.Is(err, os.ErrNotExist) {
-					// The status file of the container does not exist, so the container is still alive. Continuing to follow logs.
-					// Sleep because otherwise it can be a stress to file system to always read it when it has nothing.
-					log.G(h.Ctx).Debug(sessionContextMessage, "EOF of container logs, sleeping 4s before retrying...")
-					time.Sleep(4 * time.Second)
-				} else {
-					// The status file exist, so the container is dead. Trying to get the latest log one last time.
-					// Because the moment we found the status file, there might be some more logs to read.
-					isContainerDead = true
-					log.G(h.Ctx).Info(sessionContextMessage, "Container is found dead thanks to status file, reading last logs...")
-				}
-				continue
-			} else {
-				// Unreachable code.
-			}
+		if remaining == 0 {
+			return nil
+		}
+		if n == want && r.Context().Err() == nil {
+			// A full chunk: the log may already hold more, read it at once.
+			continue
+		}
+		// The end of the log so far, but in follow mode, is the container still alive?
+		if isContainerDead {
+			// Container already marked as dead, and we tried to get logs one last time. Exiting the loop.
+			log.G(h.Ctx).Info(sessionContextMessage, "Container was found dead and no more logs are found at this step, exiting following mode...")
+			break
+		}
+		// Checking if container is dead (meaning the job ID is not in context anymore, OR if the status file exist,
+		// OR if the status reported it terminated).
+		switch {
+		case !h.hasJob(spanCtx, podUid):
+			// The JID disappeared, so the container is dead, probably from a POD delete request. Trying to get the latest log one last time.
+			isContainerDead = true
+			log.G(h.Ctx).Info(sessionContextMessage, "Container is found dead thanks to missing JID, reading last logs...")
+		case containerEnded(podUid, req.ContainerName, containerStatusPath):
+			// The status file exists or the status reported the container terminated. Trying to get the latest log one last time.
+			isContainerDead = true
+			log.G(h.Ctx).Info(sessionContextMessage, "Container is found dead thanks to status file or status, reading last logs...")
+		case r.Context().Err() != nil:
+			// The caller went away.
+			return nil
+		default:
+			// The container is still alive: sleep, so the file system is not read again at once.
+			time.Sleep(followPollInterval)
 		}
 	}
 	// No error, err = nil
 	return nil
+}
+
+// readLogFrom reads at most limit bytes of the file at path from offset, opening it
+// again each time: on a network filesystem such as rclone an open handle may never
+// see what the job appends from another host. A file that shrank below offset
+// (truncated) is read again from the start; a missing file reads as empty. It
+// returns what it read and the offset after it, also on a failed read.
+func readLogFrom(path string, offset, limit int64) ([]byte, int64, error) {
+	f, err := openLog(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, offset, nil
+		}
+		return nil, offset, err
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err == nil && fi.Size() < offset {
+		offset = 0
+	}
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return nil, offset, err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit))
+	return data, offset + int64(len(data)), err
 }
 
 // GetLogsHandler reads Jobs' output file to return what's logged inside.
@@ -232,34 +301,7 @@ func (h *SidecarHandler) GetLogsHandler(w http.ResponseWriter, r *http.Request) 
 	output = append(output, jobOutput...)
 	output = append(output, containerOutput...)
 
-	var returnedLogs string
-
-	if req.Opts.Tail != 0 {
-		var lastLines []string
-
-		splittedLines := strings.Split(string(output), "\n")
-
-		if req.Opts.Tail > len(splittedLines) {
-			lastLines = splittedLines
-		} else {
-			lastLines = splittedLines[len(splittedLines)-req.Opts.Tail-1:]
-		}
-
-		for _, line := range lastLines {
-			returnedLogs += line + "\n"
-		}
-	} else if req.Opts.LimitBytes != 0 {
-		var lastBytes []byte
-		if req.Opts.LimitBytes > len(output) {
-			lastBytes = output
-		} else {
-			lastBytes = output[len(output)-req.Opts.LimitBytes-1:]
-		}
-
-		returnedLogs = string(lastBytes)
-	} else {
-		returnedLogs = string(output)
-	}
+	returnedLogs := cutLogs(output, req.Opts.Tail, req.Opts.LimitBytes)
 
 	if req.Opts.Timestamps && (req.Opts.SinceSeconds != 0 || !req.Opts.SinceTime.IsZero()) {
 		temp := returnedLogs
@@ -312,9 +354,18 @@ func (h *SidecarHandler) GetLogsHandler(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if req.Opts.Follow {
+		if req.Opts.LimitBytes > 0 {
+			// The follow sends only what the answer left of the limit.
+			if req.Opts.LimitBytes -= n; req.Opts.LimitBytes <= 0 {
+				return
+			}
+		}
+		// The headers and the log so far are sent: an error now only ends the
+		// stream, and goes to the plugin's log, not into the container's.
 		err := h.GetLogsFollowMode(spanCtx, req.PodUID, w, r, path, req, containerOutputPath, containerOutput, sessionContext)
 		if err != nil {
-			h.logErrorVerbose(sessionContextMessage+"follow mode error", spanCtx, w, err)
+			span.AddEvent("follow mode error: " + err.Error())
+			log.G(h.Ctx).Error(sessionContextMessage, "follow mode error: ", err)
 		}
 	}
 }
@@ -339,4 +390,25 @@ func (h *SidecarHandler) ReadLogs(logsPath string, span trace.Span, ctx context.
 		}
 	}
 	return output, nil
+}
+
+// cutLogs is the part of output a kubelet would return: with tail, the last tail
+// lines (a last line without its newline counts as one); else with limitBytes,
+// the first limitBytes bytes; else all of it. The interLink API server refuses a
+// request with both.
+func cutLogs(output []byte, tail, limitBytes int) string {
+	if tail > 0 {
+		lines := strings.SplitAfter(string(output), "\n")
+		if lines[len(lines)-1] == "" {
+			lines = lines[:len(lines)-1]
+		}
+		if tail < len(lines) {
+			lines = lines[len(lines)-tail:]
+		}
+		return strings.Join(lines, "")
+	}
+	if limitBytes > 0 && limitBytes < len(output) {
+		return string(output[:limitBytes])
+	}
+	return string(output)
 }
