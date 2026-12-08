@@ -853,8 +853,9 @@ func slurmJobGone(stdout, stderr string, exitCode int) bool {
 	}
 	switch strings.Fields(out)[0] {
 	// Unambiguously terminal squeue StateCompact codes. PR (preempted) is
-	// deliberately absent: a preempt-requeued job returns to PD.
-	case "CD", "CA", "F", "TO", "NF", "BF", "DL", slurmStateOOM, "SE":
+	// deliberately absent: a preempt-requeued job returns to PD. So is SE: Slurm
+	// requeues the job and holds it, and it runs again once released.
+	case "CD", "CA", "F", "TO", "NF", "BF", "DL", slurmStateOOM:
 		return true
 	}
 	return false

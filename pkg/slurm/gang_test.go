@@ -707,6 +707,7 @@ func TestSlurmJobGoneClassifier(t *testing.T) {
 		{"timeout", "TO\n", "", 0, true},
 		{"node fail", "NF\n", "", 0, true},
 		{"out of memory", "OOM\n", "", 0, true},
+		{"requeued and held in a special exit state", "SE\n", "", 0, false},
 		{"empty output with CLEAN exit means unknown job", "", "", 0, true},
 		{"signal-killed ssh (rc 143, silent) is NOT gone", "", "", 143, false},
 		{"ssh remote death (rc 255, silent) is NOT gone", "", "", 255, false},

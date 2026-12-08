@@ -2207,12 +2207,13 @@ func checkIfJidExists(ctx context.Context, JIDs *map[string]*JidStruct, uid stri
 
 // failedJobExitCode gives the exit code to report for a container whose status
 // file is missing when the job ended in a failure state, where Slurm's own exit
-// code can still read 0. OOM gets 137, as an OOM-killed container in Kubernetes.
+// code can still read 0, as for a job cancelled before it started. OOM gets 137,
+// as an OOM-killed container in Kubernetes.
 func failedJobExitCode(state string) (int32, bool) {
 	switch state {
 	case slurmStateOOM:
 		return 137, true
-	case "F", "TO", "PR":
+	case "F", "TO", "PR", "CA":
 		return 1, true
 	default:
 		return 0, false

@@ -239,15 +239,17 @@ func groupCreated(pods []commonIL.RetrievedPodData, jid string) []CreateStruct {
 }
 
 // sbatchLaterRe matches sbatch refusals that end once other jobs end or the
-// controller answers again: limits on the number of submitted jobs, and an
-// unreachable or busy controller. A refused account or an invalid script stays
-// permanent.
-var sbatchLaterRe = regexp.MustCompile(`(QOS|Assoc)MaxSubmitJob[A-Za-z]*|MaxSubmitJobs?Limit|Unable to contact slurm controller|Socket timed out|Slurm temporarily unable to accept job`)
+// controller answers again: limits on the number of submitted jobs, of a user,
+// an account, a QOS or an association (Slurm's reasons QOSMaxSubmitJobPerUserLimit,
+// QOSGrpSubmitJobsLimit, AssocMaxSubmitJobLimit, AssocGrpSubmitJobsLimit,
+// MaxSubmitJobsPerAccount), and an unreachable or busy controller. A refused
+// account or an invalid script stays permanent.
+var sbatchLaterRe = regexp.MustCompile(`(QOS|Assoc)?(Grp|Max)SubmitJobs?[A-Za-z]*|Unable to contact slurm controller|Socket timed out|Slurm temporarily unable to accept job`)
 
 // submitFailure is the answer to a failed sbatch. ssh failing (exit code 255) and
 // the refusals of sbatchLaterRe are 503; any other refusal by sbatch, such as an
 // invalid account or partition, is 400 with sbatch's text. Not running sbatch at
-// all stays 504, as in /create.
+// all stays 504.
 func submitFailure(err error) *createError {
 	var se *SbatchError
 	if !errors.As(err, &se) {
@@ -257,7 +259,7 @@ func submitFailure(err error) *createError {
 		return &createError{code: http.StatusServiceUnavailable, err: fmt.Errorf("ssh to the site failed: %s", strings.TrimSpace(se.Stderr))}
 	}
 	if m := sbatchLaterRe.FindString(se.Stderr); m != "" {
-		return &createError{code: http.StatusServiceUnavailable, err: fmt.Errorf("slurm takes no more jobs of this user now (%s): %s", m, strings.TrimSpace(se.Stderr))}
+		return &createError{code: http.StatusServiceUnavailable, err: fmt.Errorf("slurm takes no more jobs now (%s): %s", m, strings.TrimSpace(se.Stderr))}
 	}
 	return &createError{code: http.StatusBadRequest, err: se}
 }

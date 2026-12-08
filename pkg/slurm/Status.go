@@ -40,10 +40,10 @@ const (
 	ReasonOOMKilled  = "OOMKilled"
 	MessageOOMKilled = "SLURM job was killed due to out-of-memory condition"
 
-	// SlurmStatePattern is the regex alternation used to extract the SLURM job state
-	// from a squeue output line.  Longer alternatives (e.g. ST, OOM) are listed before
-	// shorter prefixes (S) so the regex engine picks the correct token.
-	SlurmStatePattern = `(CD|CG|F|OOM|PD|PR|R|ST|S|TO)`
+	// ReasonSlurmJobCancelled is set on every container of a job cancelled outside
+	// the plugin (state CA), whatever its exit code.
+	ReasonSlurmJobCancelled  = "Cancelled"
+	MessageSlurmJobCancelled = "SLURM job was cancelled"
 
 	// SlurmExitCodePattern is the regex used to extract the numeric exit/signal code
 	// from a squeue output line (format "<exit>:<signal>  <state>").
@@ -68,6 +68,37 @@ func terminatedContainerStatus(ctName string, startTime, finishTime time.Time, e
 		},
 		Ready: false,
 	}
+}
+
+// slurmStateAlias maps the compact states that the state switch has no case for
+// to the state whose case describes them.
+var slurmStateAlias = map[string]string{
+	"RS": "R",  // resizing
+	"SI": "R",  // being signalled
+	"SO": "CG", // staging out after the job ended
+	"RQ": "PD", // requeued
+	"RH": "PD", // requeued and held
+	"RF": "PD", // requeued by a federation
+	"RD": "PD", // held after its reservation was deleted
+	"SE": "PD", // requeued in a special exit state and held, as gangJobIsGone reads it
+	"RV": "R",  // revoked here because a sibling cluster of its federation runs or ran it; read as running, as before
+	"NF": "F",  // ended by a node failure
+	"BF": "F",  // its nodes failed to boot
+	"DL": "F",  // ended at its deadline
+}
+
+// squeueState reads the compact state from the line squeueStatusArgs asks for: the
+// exit code, then the state, mapped through slurmStateAlias.
+func squeueState(stdout string) string {
+	for _, line := range strings.Split(stdout, "\n") {
+		if fields := strings.Fields(line); len(fields) >= 2 {
+			if alias, ok := slurmStateAlias[fields[1]]; ok {
+				return alias
+			}
+			return fields[1]
+		}
+	}
+	return ""
 }
 
 // StatusHandler performs a squeue --me and uses regular expressions to get the running Jobs' status
@@ -223,9 +254,7 @@ func (h *SidecarHandler) StatusHandler(w http.ResponseWriter, r *http.Request) {
 
 					resp = append(resp, commonIL.PodStatus{PodName: pod.Name, PodUID: string(pod.UID), PodNamespace: pod.Namespace, Containers: containerStatuses})
 				} else {
-					statePattern := SlurmStatePattern
-					stateRe := regexp.MustCompile(statePattern)
-					stateMatch := stateRe.FindString(execReturn.Stdout)
+					stateMatch := squeueState(execReturn.Stdout)
 
 					// If the job is not in terminal state, the exit code has no meaning, however squeue returns 0 for exit code in this case. Just ignore the value.
 					// Magic REGEX that matches any number from 0 to 255 included. Eg: match 2, 255, does not match 256, 02, -1.
@@ -329,7 +358,8 @@ func (h *SidecarHandler) StatusHandler(w http.ResponseWriter, r *http.Request) {
 							containerStatuses = append(containerStatuses, containerStatus)
 						}
 						resp = append(resp, commonIL.PodStatus{PodName: pod.Name, PodUID: string(pod.UID), PodNamespace: pod.Namespace, Containers: containerStatuses})
-					case "PD":
+					case "PD", "CF":
+						// CF: the job has its nodes but waits for them to boot.
 						for _, ct := range pod.Spec.Containers {
 							containerStatus := v1.ContainerStatus{Name: ct.Name, State: v1.ContainerState{Waiting: &v1.ContainerStateWaiting{}}, Ready: false}
 							containerStatuses = append(containerStatuses, containerStatus)
@@ -504,8 +534,12 @@ func (h *SidecarHandler) StatusHandler(w http.ResponseWriter, r *http.Request) {
 								log.G(h.Ctx).Error(err)
 								continue
 							}
-							containerStatus := v1.ContainerStatus{Name: ct.Name, State: v1.ContainerState{Terminated: &v1.ContainerStateTerminated{StartedAt: metav1.Time{Time: (*h.JIDs)[uid].StartTime}, FinishedAt: metav1.Time{Time: (*h.JIDs)[uid].EndTime}, ExitCode: exitCode}}, Ready: false}
-							containerStatuses = append(containerStatuses, containerStatus)
+							reason, message := "", ""
+							if stateMatch == "CA" {
+								// Cancelled outside the plugin, by scancel or an administrator.
+								reason, message = ReasonSlurmJobCancelled, MessageSlurmJobCancelled
+							}
+							containerStatuses = append(containerStatuses, terminatedContainerStatus(ct.Name, (*h.JIDs)[uid].StartTime, (*h.JIDs)[uid].EndTime, exitCode, reason, message))
 						}
 						resp = append(resp, commonIL.PodStatus{PodName: pod.Name, PodUID: string(pod.UID), PodNamespace: pod.Namespace, Containers: containerStatuses})
 					}

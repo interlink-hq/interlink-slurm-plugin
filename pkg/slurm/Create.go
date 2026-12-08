@@ -44,7 +44,7 @@ func (h *SidecarHandler) SubmitHandler(w http.ResponseWriter, r *http.Request) {
 	var data commonIL.RetrievedPodData
 	err = json.Unmarshal(bodyBytes, &data)
 	if err != nil {
-		h.handleError(spanCtx, w, http.StatusGatewayTimeout, err)
+		h.handleError(spanCtx, w, http.StatusBadRequest, err)
 		return
 	}
 
@@ -158,7 +158,7 @@ func (h *SidecarHandler) createPod(spanCtx context.Context, data commonIL.Retrie
 		if workDir != filesPath {
 			os.RemoveAll(workDir)
 		}
-		return CreateStruct{}, &createError{code: http.StatusGatewayTimeout, err: err}
+		return CreateStruct{}, submitFailure(err)
 	}
 	log.G(h.Ctx).Info(out)
 	jid, err := handleJidAndPodUid(h.Ctx, data.Pod, h.JIDs, out, filesPath, workDir)
