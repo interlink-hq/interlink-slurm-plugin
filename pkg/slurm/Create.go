@@ -387,6 +387,13 @@ func (h *SidecarHandler) renderPod(spanCtx context.Context, data commonIL.Retrie
 			os.RemoveAll(filesPath)
 			return fail(http.StatusInternalServerError, err)
 		}
+		// A follow of the pod's log finds the work directory through this file
+		// also before the pod has a job, e.g. as a gang member still buffered.
+		if err = os.WriteFile(filesPath+"/WorkDir.path", []byte(workDir), 0o600); err != nil {
+			log.G(h.Ctx).Error("Can't write WorkDir.path: ", err)
+			os.RemoveAll(filesPath)
+			return fail(http.StatusInternalServerError, err)
+		}
 	}
 
 	if data.JobScript == "" {

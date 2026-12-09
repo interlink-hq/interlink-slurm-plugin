@@ -931,10 +931,11 @@ func readMemberContainerExitCode(path, ctName string) (int32, bool, error) {
 
 // stampJID mirrors handleJidAndPodUid's on-disk bookkeeping for one member so
 // LoadJIDs can rehydrate every gang member on plugin restart. It writes
-// JobID.jid / PodUID.uid / PodNamespace.ns (and WorkDir.path when the job dir is
-// elsewhere) into the member's OWN dir, writes the gang.marker (so this member is
-// recognised as a gang member across restarts), and registers the JID in the
-// shared JIDs map with Gang=true. The caller MUST hold h.GangMu.
+// JobID.jid / PodUID.uid / PodNamespace.ns into the member's OWN dir (renderPod
+// already wrote WorkDir.path when the job dir is elsewhere), writes the
+// gang.marker (so this member is recognised as a gang member across restarts),
+// and registers the JID in the shared JIDs map with Gang=true. The caller MUST
+// hold h.GangMu.
 func stampJID(ctx context.Context, jids *map[string]*JidStruct, uid, ns, jid, dir, workDir string) error {
 	if err := os.WriteFile(dir+"/JobID.jid", []byte(jid), 0o600); err != nil {
 		log.G(ctx).Error("Can't write JobID.jid for ", uid, ": ", err)
@@ -954,10 +955,6 @@ func stampJID(ctx context.Context, jids *map[string]*JidStruct, uid, ns, jid, di
 	}
 	entry := &JidStruct{PodUID: uid, PodNamespace: ns, JID: jid, Gang: true}
 	if workDir != dir {
-		if err := os.WriteFile(dir+"/WorkDir.path", []byte(workDir), 0o600); err != nil {
-			log.G(ctx).Error("Can't write WorkDir.path for ", uid, ": ", err)
-			return err
-		}
 		entry.WorkDir = workDir
 	}
 	(*jids)[uid] = entry
