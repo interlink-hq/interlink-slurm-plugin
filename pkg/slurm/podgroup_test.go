@@ -331,7 +331,7 @@ func TestCreatePodGroupRefusals(t *testing.T) {
 
 // A refused sbatch answers 503 for what trying again later can fix and 400 for a
 // job Slurm refuses, with sbatch's text, and leaves nothing behind, so a later
-// call starts afresh. /create keeps answering 504 for the same refusal.
+// call starts afresh. /create answers the same for the same refusal.
 func TestCreatePodGroupSbatchRefused(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -343,6 +343,9 @@ func TestCreatePodGroupSbatchRefused(t *testing.T) {
 		{"QOS submit limit", "sbatch: error: QOSMaxSubmitJobPerUserLimit\nsbatch: error: Batch job submission failed: Job violates accounting/QOS policy (job submit limit, user's size and/or time limits)", 1, http.StatusServiceUnavailable},
 		{"association submit limit", "sbatch: error: AssocMaxSubmitJobLimit\nsbatch: error: Batch job submission failed: Job violates accounting/QOS policy (job submit limit, user's size and/or time limits)", 1, http.StatusServiceUnavailable},
 		{"submit limit", "sbatch: error: MaxSubmitJobsLimit", 1, http.StatusServiceUnavailable},
+		{"QOS group submit limit", "sbatch: error: QOSGrpSubmitJobsLimit\nsbatch: error: Batch job submission failed: Job violates accounting/QOS policy (job submit limit, user's size and/or time limits)", 1, http.StatusServiceUnavailable},
+		{"association group submit limit", "sbatch: error: AssocGrpSubmitJobsLimit\nsbatch: error: Batch job submission failed: Job violates accounting/QOS policy (job submit limit, user's size and/or time limits)", 1, http.StatusServiceUnavailable},
+		{"account submit limit", "sbatch: error: MaxSubmitJobsPerAccount\nsbatch: error: Batch job submission failed: Job violates accounting/QOS policy (job submit limit, user's size and/or time limits)", 1, http.StatusServiceUnavailable},
 		{"controller down", "sbatch: error: Batch job submission failed: Unable to contact slurm controller (connect failure)", 1, http.StatusServiceUnavailable},
 		{"controller busy", "sbatch: error: Batch job submission failed: Socket timed out on send/recv operation", 1, http.StatusServiceUnavailable},
 		{"controller not accepting", "sbatch: error: Slurm temporarily unable to accept job, sleeping and retrying", 1, http.StatusServiceUnavailable},
@@ -372,8 +375,8 @@ func TestCreatePodGroupSbatchRefused(t *testing.T) {
 				t.Fatalf("state left behind: JIDs %v, gangs %v", *h.JIDs, h.GangTable)
 			}
 
-			if rec := submitPod(t, h, newGangPod("uid-one", nil)); rec.Code != http.StatusGatewayTimeout {
-				t.Fatalf("/create: code %d %q, want 504 as before", rec.Code, rec.Body.String())
+			if rec := submitPod(t, h, newGangPod("uid-one", nil)); rec.Code != tt.want || !strings.Contains(rec.Body.String(), firstLine) {
+				t.Fatalf("/create: code %d %q, want %d with sbatch's text", rec.Code, rec.Body.String(), tt.want)
 			}
 
 			h.Config.Sbatchpath = writeStubScript(t, t.TempDir(), "sbatch", "echo 'Submitted batch job 43'")

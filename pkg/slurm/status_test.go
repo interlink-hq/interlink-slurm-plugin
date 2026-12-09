@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -21,49 +22,45 @@ import (
 	commonIL "github.com/interlink-hq/interlink/pkg/interlink"
 )
 
-// TestSlurmStateRegex validates that all expected SLURM state codes, including the
-// newly-added TO (TIMEOUT) and OOM (out-of-memory) codes, are matched by the regex
-// used in StatusHandler.  It also checks that multi-character codes like ST are not
-// shadowed by the single-character S alternative.
-func TestSlurmStateRegex(t *testing.T) {
-	re := regexp.MustCompile(SlurmStatePattern)
-
+// squeueState reads the state field exactly, so that CA and CF are not read as F
+// and a compound state as its first letter, and names the states the status
+// switch has no case for as the case that describes them.
+func TestSqueueState(t *testing.T) {
 	tests := []struct {
-		name       string
 		squeueLine string // simulated squeue output: "<exit_code> <state>"
-		wantState  string
-		wantMatch  bool
+		want       string
 	}{
-		// Pre-existing states
-		{"completed", "0                 CD", "CD", true},
-		{"completing", "0                 CG", "CG", true},
-		{"failed", "1                 F", "F", true},
-		{"pending", "0                 PD", "PD", true},
-		{"preempted", "0:15              PR", "PR", true},
-		{"running", "0                 R", "R", true},
-		{"suspended", "0                 S", "S", true},
-		// ST must not be shadowed by S
-		{"stopped", "0                 ST", "ST", true},
-		// Newly handled states
-		{"timeout", "0:15              TO", "TO", true},
-		{"oom", "0:9               OOM", "OOM", true},
-		// Completely unknown state should not match
-		{"unknown state XY", "0                 XY", "", false},
+		{"0                 CD", "CD"},
+		{"0                 CG", "CG"},
+		{"1                 F", "F"},
+		{"0                 PD", "PD"},
+		{"0:15              PR", "PR"},
+		{"0                 R", "R"},
+		{"0                 S", "S"},
+		{"0                 ST", "ST"},
+		{"0:15              TO", "TO"},
+		{"0:9               OOM", "OOM"},
+		{"0:15              CA", "CA"},
+		{"0                 CF", "CF"},
+		{"0                 RQ", "PD"},
+		{"0                 RH", "PD"},
+		{"0                 RF", "PD"},
+		{"0                 RD", "PD"},
+		{"0                 SE", "PD"},
+		{"0                 RS", "R"},
+		{"0                 SI", "R"},
+		{"0                 SO", "CG"},
+		{"0                 RV", "R"},
+		{"0                 NF", "F"},
+		{"0                 BF", "F"},
+		{"0                 DL", "F"},
+		{"\n0                 R\n", "R"},
+		{"", ""},
 	}
-
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			match := re.FindString(tt.squeueLine)
-			if tt.wantMatch {
-				if match != tt.wantState {
-					t.Errorf("regex matched %q, want %q for input %q", match, tt.wantState, tt.squeueLine)
-				}
-			} else {
-				if match != "" {
-					t.Errorf("regex unexpectedly matched %q for input %q", match, tt.squeueLine)
-				}
-			}
-		})
+		if got := squeueState(tt.squeueLine); got != tt.want {
+			t.Errorf("squeueState(%q) = %q, want %q", tt.squeueLine, got, tt.want)
+		}
 	}
 }
 
@@ -513,4 +510,99 @@ func TestStatusClosesTimeFiles(t *testing.T) {
 			}
 		})
 	}
+}
+
+// /status reports each squeue state: a configuring job waits instead of failing,
+// a requeued one waits again, and a cancelled job ends with reason Cancelled
+// whatever its exit code.
+func TestStatusPerSqueueState(t *testing.T) {
+	const (
+		namespace = "default"
+		podUID    = "uid-state"
+		jid       = "4242"
+	)
+	tests := []struct {
+		line       string // squeue's exit code and state
+		statusFile string // run-main.status, when the container wrote it
+		want       v1.ContainerState
+	}{
+		{line: "0:0                 PD", want: v1.ContainerState{Waiting: &v1.ContainerStateWaiting{}}},
+		{line: "0:0                 CF", want: v1.ContainerState{Waiting: &v1.ContainerStateWaiting{}}},
+		{line: "0:0                 RQ", want: v1.ContainerState{Waiting: &v1.ContainerStateWaiting{}}},
+		{line: "0:15                CA", want: v1.ContainerState{Terminated: &v1.ContainerStateTerminated{
+			ExitCode: 15, Reason: ReasonSlurmJobCancelled, Message: MessageSlurmJobCancelled}}},
+		{line: "0:0                 CA", statusFile: "0", want: v1.ContainerState{Terminated: &v1.ContainerStateTerminated{
+			ExitCode: 0, Reason: ReasonSlurmJobCancelled, Message: MessageSlurmJobCancelled}}},
+		{line: "0:0                 CA", want: v1.ContainerState{Terminated: &v1.ContainerStateTerminated{
+			ExitCode: 1, Reason: ReasonSlurmJobCancelled, Message: MessageSlurmJobCancelled}}},
+		{line: "0:0                 NF", want: v1.ContainerState{Terminated: &v1.ContainerStateTerminated{ExitCode: 1}}},
+		{line: "0:0                 BF", want: v1.ContainerState{Terminated: &v1.ContainerStateTerminated{ExitCode: 1}}},
+		{line: "0:0                 R", want: v1.ContainerState{Running: &v1.ContainerStateRunning{}}},
+		{line: "0:0                 RV", want: v1.ContainerState{Running: &v1.ContainerStateRunning{}}},
+		{line: "0:0                 CD", statusFile: "0", want: v1.ContainerState{Terminated: &v1.ContainerStateTerminated{}}},
+		{line: "1:0                 F", statusFile: "3", want: v1.ContainerState{Terminated: &v1.ContainerStateTerminated{ExitCode: 3}}},
+		{line: "0:15                TO", want: v1.ContainerState{Terminated: &v1.ContainerStateTerminated{
+			ExitCode: 15, Reason: ReasonSlurmJobTimeout, Message: MessageSlurmJobTimeout}}},
+	}
+	for _, tt := range tests {
+		t.Run(strings.Join(strings.Fields(tt.line), " "), func(t *testing.T) {
+			resetStatusCache()
+			t.Cleanup(resetStatusCache)
+			squeue := filepath.Join(t.TempDir(), "squeue")
+			if err := os.WriteFile(squeue, []byte("#!/bin/sh\necho '"+tt.line+"'\n"), 0o700); err != nil { //nolint:gosec // the fake squeue must be executable
+				t.Fatal(err)
+			}
+			dataRoot := t.TempDir() + "/"
+			dir := dataRoot + namespace + "-" + podUID
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if tt.statusFile != "" {
+				if err := os.WriteFile(dir+"/run-main.status", []byte(tt.statusFile+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			jids := map[string]*JidStruct{podUID: {JID: jid, PodUID: podUID, PodNamespace: namespace}}
+			h := &SidecarHandler{Config: SlurmConfig{Squeuepath: squeue, DataRootFolder: dataRoot}, JIDs: &jids, Ctx: context.Background()}
+			pod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: namespace, UID: podUID},
+				Spec:       v1.PodSpec{Containers: []v1.Container{{Name: "main"}}},
+			}
+			body, err := json.Marshal([]*v1.Pod{pod})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			h.StatusHandler(rec, httptest.NewRequest(http.MethodGet, "/status", bytes.NewReader(body)))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("code = %d, body %q", rec.Code, rec.Body.String())
+			}
+			var resp []commonIL.PodStatus
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if len(resp) != 1 || len(resp[0].Containers) != 1 {
+				t.Fatalf("statuses = %+v", resp)
+			}
+			got := resp[0].Containers[0].State
+			if got.Running != nil {
+				got.Running.StartedAt = metav1.Time{}
+			}
+			if got.Terminated != nil {
+				got.Terminated.StartedAt, got.Terminated.FinishedAt = metav1.Time{}, metav1.Time{}
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("state = %s\nwant    %s", stateJSON(t, got), stateJSON(t, tt.want))
+			}
+		})
+	}
+}
+
+func stateJSON(t *testing.T, s v1.ContainerState) string {
+	t.Helper()
+	raw, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
 }

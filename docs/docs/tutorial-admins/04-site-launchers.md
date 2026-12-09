@@ -40,7 +40,8 @@ The same call sent again for the same pods answers with the same job, without a 
 afresh once the old job has ended, and refused with 503 while it runs. A refusal by
 `sbatch` answers 503 when trying again later can work (ssh to the site failed, a limit on
 submitted jobs, a busy controller) and 400 otherwise (an invalid account, partition or
-QOS), with `sbatch`'s text; the pods' files are removed.
+QOS), with `sbatch`'s text; the pods' files are removed. `/create` answers a single pod's
+refused `sbatch` the same way.
 
 ## Which pods form a gang
 

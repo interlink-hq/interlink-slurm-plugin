@@ -396,3 +396,16 @@ func TestSubmitHandlerRefusesGroupWithoutSize(t *testing.T) {
 		t.Fatalf("gang scheduling off: %d %q, want job 42", rec.Code, rec.Body.String())
 	}
 }
+
+// A body /create cannot parse is the caller's mistake: 400, and no job.
+func TestCreateUnparseableBody(t *testing.T) {
+	h, _, _, sbatchCount := newPodGroupHandler(t, "echo 'Submitted batch job 43'")
+	rec := httptest.NewRecorder()
+	h.SubmitHandler(rec, httptest.NewRequest(http.MethodPost, "/create", strings.NewReader("{")))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("code %d %q, want 400", rec.Code, rec.Body.String())
+	}
+	if n := countLines(t, sbatchCount); n != 0 {
+		t.Fatalf("sbatch ran %d times, want 0", n)
+	}
+}
