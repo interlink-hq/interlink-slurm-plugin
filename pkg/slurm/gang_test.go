@@ -481,7 +481,7 @@ func TestProduceGangSLURMScriptShape(t *testing.T) {
 		"--export=ALL,RANK=0",
 		"--export=ALL,RANK=1",
 		"MASTER_ADDR=\"$head_ip\"",
-		"RAY_ADDRESS=\"$head_ip:6379\"",
+		"RAY_ADDRESS=\"$head_ip:$MASTER_PORT\"",
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("gang script missing coordination export %q\n---\n%s", want, s)
@@ -851,7 +851,7 @@ func TestProduceGangSLURMScriptDefaultModeUnchanged(t *testing.T) {
 			}
 		}
 		// Ray coordination env present (RAY_ADDRESS is emitted for all gangs today).
-		if !strings.Contains(s, "RAY_ADDRESS=\"$head_ip:6379\"") {
+		if !strings.Contains(s, "RAY_ADDRESS=\"$head_ip:$MASTER_PORT\"") {
 			t.Errorf("default mode must keep the RAY_ADDRESS coordination env\n---\n%s", s)
 		}
 		// No MPI launcher whatsoever.
@@ -881,6 +881,69 @@ func TestProduceGangSLURMScriptDefaultModeUnchanged(t *testing.T) {
 			t.Errorf("torch default mode must NOT emit an MPI launcher\n---\n%s", s)
 		}
 	})
+}
+
+// Each rank of a gang gets the coordination port of its job, so two gangs on one
+// node do not listen on the same port; a Ray gang keeps Ray's GCS port. RAY_ADDRESS
+// points to the head on that port.
+func TestGangCoordinationPortPerJob(t *testing.T) {
+	skipWithoutBash(t)
+	ports := func(t *testing.T, jobID string, ray bool) []string {
+		t.Setenv("SLURM_JOB_ID", jobID)
+		dataRoot := t.TempDir() + string(os.PathSeparator)
+		head := mkMember(t, dataRoot, "h", map[string]string{GangEndAnnotation: GangEndAll})
+		worker := mkMember(t, dataRoot, "w", nil)
+		if ray {
+			head.Pod.Labels = map[string]string{RayNodeTypeLabel: GangRoleHead}
+			worker.Pod.Labels = map[string]string{RayNodeTypeLabel: GangRoleWorker}
+		}
+		entry, ordered := gangOf("g", head, worker)
+		show := `echo "$MASTER_PORT $RAY_ADDRESS"` + "\n"
+		out, err := runGangLocally(t, dataRoot, entry, ordered, map[*BufferedMember]string{head: show, worker: show})
+		if err != nil {
+			t.Fatalf("gang job: %v\n%s", err, out)
+		}
+		var got []string
+		for _, m := range ordered {
+			b, err := os.ReadFile(filepath.Join(m.WorkDir, "job.out"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, strings.TrimSpace(string(b)))
+		}
+		return got
+	}
+	for _, tc := range []struct {
+		jobID string
+		ray   bool
+		want  string
+	}{
+		{"4242", false, "24242 127.0.0.1:24242"},
+		{"14243", false, "24243 127.0.0.1:24243"},
+		{"4242", true, "6379 127.0.0.1:6379"},
+	} {
+		got := ports(t, tc.jobID, tc.ray)
+		if got[0] != tc.want || got[1] != tc.want {
+			t.Errorf("job %s (ray %v): ranks see %q, want %q on both", tc.jobID, tc.ray, got, tc.want)
+		}
+	}
+
+	// A site launcher that starts a Ray head on MASTER_PORT, without KubeRay's labels.
+	t.Setenv("SLURM_JOB_ID", "4242")
+	dataRoot := t.TempDir() + string(os.PathSeparator)
+	config := SlurmConfig{BashPath: testBashPath, DataRootFolder: dataRoot,
+		SiteScriptPath: writeSite(t, testRay+"-launcher() {\n  echo \"$MASTER_PORT $RAY_ADDRESS\"\n}\n")}
+	extra := map[string]string{LauncherAnnotation: testRay}
+	entry, ordered := gangOf("g",
+		mkGangMemberWithRC(t, dataRoot, "h", extra, []string{testPython}, []string{testScript}),
+		mkGangMemberWithRC(t, dataRoot, "w", extra, []string{testPython}, []string{testScript}))
+	if out, err := runGangLocallyWith(t, config, entry, ordered, nil); err != nil {
+		t.Fatalf("gang job: %v\n%s", err, out)
+	}
+	b, err := os.ReadFile(filepath.Join(ordered[0].WorkDir, "ranks", "rank-0.out"))
+	if got := strings.TrimSpace(string(b)); err != nil || got != "24242 127.0.0.1:24242" {
+		t.Errorf("launcher sees %q (%v), want %q", got, err, "24242 127.0.0.1:24242")
+	}
 }
 
 // mpi-env hook: SINGULARITYENV_<K> exports appear for a given annotation, in BOTH

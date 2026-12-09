@@ -34,15 +34,17 @@ import (
 	"al.essio.dev/pkg/shellescape"
 )
 
-// gangCoordinationPort is the coordination port exported to every rank as
-// MASTER_PORT / the Ray GCS port. Set to Ray's native GCS port 6379 so KubeRay's
-// injected RAY_PORT/RAY_ADDRESS env (which hardcode 6379) stay CONSISTENT with the
-// port the head actually binds -- otherwise a Ray client that discovers the
-// cluster via the RAY_ADDRESS env var (rather than an explicit --address) would
-// dial the wrong port. torch/MPI don't care about the specific value, so 6379 is
-// safe for all frameworks. Fixed for now; a future change can make it per-gang /
-// annotation-driven.
-const gangCoordinationPort = 6379
+// rayGCSPort is the port of Ray's GCS on the head: KubeRay starts the head on it
+// and puts it in the RAY_PORT/RAY_ADDRESS env of its pods, so a Ray gang keeps
+// it as MASTER_PORT, and two Ray gangs on one node still collide. RAY_ADDRESS is
+// MASTER_ADDR:MASTER_PORT in every gang.
+const rayGCSPort = 6379
+
+// gangJobPort is MASTER_PORT for any other gang, expanded by the batch script:
+// a port per job, so that two gangs on one node listen on the same one only when
+// their job IDs differ by a multiple of 10000. 20000-29999 is below Linux's
+// default ephemeral port range (32768-60999).
+const gangJobPort = "$((20000 + SLURM_JOB_ID % 10000))"
 
 // preExecAnnotation is shell the job script runs before the workload.
 const preExecAnnotation = "slurm-job.vk.io/pre-exec"
@@ -101,6 +103,17 @@ func gangRoleFromMeta(metadata metav1.ObjectMeta) string {
 		return GangRoleHead
 	}
 	return GangRoleWorker
+}
+
+// isRayGang reports whether the gang is a Ray cluster: KubeRay labels its pods
+// with their Ray node type.
+func isRayGang(ordered []*BufferedMember) bool {
+	for _, m := range ordered {
+		if m.Pod.Labels[RayNodeTypeLabel] != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // gangGuaranteeTimeout returns the configured gang buffering timeout. When gang
@@ -374,16 +387,19 @@ func produceGangSLURMScript(
 	body.WriteString("mkdir -p " + shellescape.Quote(config.DataRootFolder+gangHeadsDirName) +
 		" && hostname -f > " + shellescape.Quote(headDiscovery) + " || true\n\n")
 
-	port := gangCoordinationPort
+	port := gangJobPort
+	if isRayGang(ordered) {
+		port = strconv.Itoa(rayGCSPort)
+	}
 
 	// Resolve the allocation's nodes and the head IP.
 	body.WriteString(`mapfile -t nodes < <(scontrol show hostnames "$SLURM_JOB_NODELIST")` + "\n")
 	body.WriteString(`head_node="${nodes[0]}"` + "\n")
 	body.WriteString(`head_ip=$(srun --nodes=1 --ntasks=1 -w "$head_node" hostname --ip-address | awk '{print $1}')` + "\n")
 	body.WriteString("export MASTER_ADDR=\"$head_ip\"\n")
-	body.WriteString("export MASTER_PORT=" + strconv.Itoa(port) + "\n")
+	body.WriteString("export MASTER_PORT=" + port + "\n")
 	body.WriteString("export WORLD_SIZE=" + strconv.Itoa(n) + "\n")
-	body.WriteString("export RAY_ADDRESS=\"$head_ip:" + strconv.Itoa(port) + "\"\n")
+	body.WriteString("export RAY_ADDRESS=\"$head_ip:$MASTER_PORT\"\n")
 	body.WriteString(`echo "gang " ` + shellescape.Quote(entry.Name) + ` " head_node=$head_node head_ip=$head_ip world_size=` + strconv.Itoa(n) + `"` + "\n")
 	// Gang topology exported for injected launchers (launcher_main reads these).
 	body.WriteString("export GANG_NNODES=" + strconv.Itoa(n) + "\n")
@@ -407,7 +423,7 @@ func produceGangSLURMScript(
 		emitSiteLauncher(ctx, &body, config, ordered, launcherName)
 	} else {
 		endAll := strings.TrimSpace(ordered[0].Pod.Annotations[GangEndAnnotation]) == GangEndAll
-		emitGangPerRankLaunch(&body, ordered, n, port, config.SocketDirRoot, endAll)
+		emitGangPerRankLaunch(&body, ordered, n, config.SocketDirRoot, endAll)
 	}
 
 	// --- write job.slurm -------------------------------------------------------
@@ -543,7 +559,7 @@ func withEnrootEnv(runtimeCmd, args []string) []string {
 // when the pods name no site launcher. With endAll (GangEndAll) there is no
 // barrier and no driver: every rank runs to its end and the gang fails with the
 // code of the lowest rank that failed.
-func emitGangPerRankLaunch(bodyPtr *strings.Builder, ordered []*BufferedMember, n, port int, socketRoot string, endAll bool) {
+func emitGangPerRankLaunch(bodyPtr *strings.Builder, ordered []*BufferedMember, n int, socketRoot string, endAll bool) {
 	body := bodyPtr
 	// Track background PIDs so we can wait/teardown.
 	body.WriteString("declare -a RANK_PIDS=()\n\n")
@@ -590,8 +606,8 @@ func emitGangPerRankLaunch(bodyPtr *strings.Builder, ordered []*BufferedMember, 
 		// (double-quoted here), so the value is baked into the srun command line and
 		// reaches the task regardless of the site's default SLURM export policy.
 		body.WriteString("     --export=ALL,RANK=" + strconv.Itoa(m.Rank) + ",WORLD_SIZE=" + strconv.Itoa(n) +
-			",MASTER_ADDR=\"$head_ip\",MASTER_PORT=" + strconv.Itoa(port) +
-			",RAY_ADDRESS=\"$head_ip:" + strconv.Itoa(port) + "\" \\\n")
+			",MASTER_ADDR=\"$head_ip\",MASTER_PORT=\"$MASTER_PORT\"" +
+			",RAY_ADDRESS=\"$head_ip:$MASTER_PORT\" \\\n")
 		body.WriteString("     -o " + shellescape.Quote(out) + " -e " + shellescape.Quote(errOut) + " --open-mode=truncate \\\n")
 		body.WriteString("  bash -c " + shellescape.Quote(inner) + " &\n")
 		body.WriteString("RANK_PIDS+=($!)\n\n")
