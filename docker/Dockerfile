@@ -19,11 +19,14 @@ FROM ghcr.io/slinkyproject/slurmd:${SLURM_TAG}
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Install runtime dependencies + Apptainer
+# Install runtime dependencies + Apptainer. The PPA's signing key is in the repo, so
+# the build does not call the Launchpad API (add-apt-repository), which times out.
+COPY docker/apptainer-ppa.asc /etc/apt/keyrings/apptainer-ppa.asc
 RUN apt-get -o Acquire::Retries=10 update \
   && apt-get -o Acquire::Retries=10 install -y --no-install-recommends \
-    software-properties-common sshpass slirp4netns iproute2 curl ca-certificates \
-  && add-apt-repository -yn ppa:apptainer/ppa \
+    sshpass slirp4netns iproute2 curl ca-certificates \
+  && echo "deb [signed-by=/etc/apt/keyrings/apptainer-ppa.asc] https://ppa.launchpadcontent.net/apptainer/ppa/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") main" \
+    > /etc/apt/sources.list.d/apptainer-ppa.list \
   && apt-get -o Acquire::Retries=10 update \
   && apt-get -o Acquire::Retries=10 install -y --no-install-recommends apptainer \
   && update-ca-certificates \
