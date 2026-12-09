@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
@@ -86,6 +88,103 @@ func TestSubmitHandlerBindsSocketDir(t *testing.T) {
 			}
 			if !strings.Contains(jobSh, tt.want) {
 				t.Errorf("job.sh lacks %q\n---\n%s", tt.want, jobSh)
+			}
+		})
+	}
+}
+
+const exitZeroScript = "#!/bin/sh\nexit 0\n"
+
+// Every file that sbatch or the job reads is written through a write-only handle
+// and closed before sbatch: rclone's --vfs-cache-mode minimal uploads such a
+// file by the time Close returns, and a read-write one only later.
+func TestSubmitHandlerJobFilesWriteOnly(t *testing.T) {
+	saved := closeJobFile
+	t.Cleanup(func() { closeJobFile = saved })
+	closed := map[string]bool{}
+	closeJobFile = func(f *os.File) error {
+		if _, err := f.ReadAt(make([]byte, 1), 0); !errors.Is(err, syscall.EBADF) {
+			t.Errorf("%s: read %v, want EBADF: the handle must not read", f.Name(), err)
+		}
+		closed[filepath.Base(f.Name())] = true
+		return f.Close()
+	}
+	sbatch := filepath.Join(t.TempDir(), "sbatch")
+	if err := os.WriteFile(sbatch, []byte("#!/bin/sh\necho 'Submitted batch job 42'\n"), 0o755); err != nil { //nolint:gosec // a fake executable
+		t.Fatal(err)
+	}
+	data := commonIL.RetrievedPodData{
+		Pod: v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: socketTestPod, Namespace: metav1.NamespaceDefault, UID: socketTestUID},
+			Spec:       v1.PodSpec{Containers: []v1.Container{{Name: "workload", Image: busyboxImage, Env: []v1.EnvVar{{Name: "A", Value: "1"}}}}},
+		},
+		JobScript: exitZeroScript,
+	}
+	body, err := json.Marshal(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jids := map[string]*JidStruct{}
+	h := &SidecarHandler{
+		Config: SlurmConfig{Sbatchpath: sbatch, ContainerRuntime: singularityRuntime, SingularityPath: singularityRuntime, DataRootFolder: t.TempDir() + "/"},
+		JIDs:   &jids,
+		Ctx:    context.Background(),
+	}
+	rec := httptest.NewRecorder()
+	h.SubmitHandler(rec, httptest.NewRequest(http.MethodPost, "/create", bytes.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("SubmitHandler() code = %d, body %q", rec.Code, rec.Body.String())
+	}
+	for _, name := range []string{"workload_envfile.properties", "jobScript.sh", "job.slurm", "job.sh"} {
+		if !closed[name] {
+			t.Errorf("%s was not closed before sbatch, closed %v", name, closed)
+		}
+	}
+}
+
+// A failed Close of jobScript.sh or of the env file, how rclone reports a failed
+// upload, fails the create before sbatch runs.
+func TestSubmitHandlerFailedJobFileClose(t *testing.T) {
+	for _, name := range []string{"jobScript.sh", "workload_envfile.properties"} {
+		t.Run(name, func(t *testing.T) {
+			saved := closeJobFile
+			t.Cleanup(func() { closeJobFile = saved })
+			closeJobFile = func(f *os.File) error {
+				err := f.Close()
+				if filepath.Base(f.Name()) == name {
+					return errors.New("upload failed")
+				}
+				return err
+			}
+			ran := filepath.Join(t.TempDir(), "sbatch-ran")
+			sbatch := filepath.Join(t.TempDir(), "sbatch")
+			if err := os.WriteFile(sbatch, []byte("#!/bin/sh\ntouch "+ran+"\necho 'Submitted batch job 42'\n"), 0o755); err != nil { //nolint:gosec // a fake executable
+				t.Fatal(err)
+			}
+			data := commonIL.RetrievedPodData{
+				Pod: v1.Pod{
+					ObjectMeta: metav1.ObjectMeta{Name: socketTestPod, Namespace: metav1.NamespaceDefault, UID: socketTestUID},
+					Spec:       v1.PodSpec{Containers: []v1.Container{{Name: "workload", Image: busyboxImage, Env: []v1.EnvVar{{Name: "A", Value: "1"}}}}},
+				},
+				JobScript: exitZeroScript,
+			}
+			body, err := json.Marshal(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			jids := map[string]*JidStruct{}
+			h := &SidecarHandler{
+				Config: SlurmConfig{Sbatchpath: sbatch, ContainerRuntime: singularityRuntime, SingularityPath: singularityRuntime, DataRootFolder: t.TempDir() + "/"},
+				JIDs:   &jids,
+				Ctx:    context.Background(),
+			}
+			rec := httptest.NewRecorder()
+			h.SubmitHandler(rec, httptest.NewRequest(http.MethodPost, "/create", bytes.NewReader(body)))
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("SubmitHandler() code = %d, body %q, want 500", rec.Code, rec.Body.String())
+			}
+			if _, err := os.Stat(ran); err == nil {
+				t.Fatalf("sbatch ran after %s failed to close", name)
 			}
 		})
 	}

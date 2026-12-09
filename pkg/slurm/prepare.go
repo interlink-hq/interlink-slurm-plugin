@@ -805,7 +805,7 @@ func createEnvFile(Ctx context.Context, config SlurmConfig, podData commonIL.Ret
 		}
 	}
 
-	envfile, err := os.Create(envfilePath)
+	envfile, err := createFile(envfilePath)
 	if err != nil {
 		log.G(Ctx).Error(err)
 		return nil, nil, err
@@ -857,17 +857,22 @@ func createEnvFile(Ctx context.Context, config SlurmConfig, podData commonIL.Ret
 		return nil, nil, err
 	}
 
-	// Calling Close() in case of error. If not error, the defer will close it again but it should be idempotent.
-	envfile.Close()
+	// The job reads the file: a failed Close, how rclone reports a failed upload,
+	// fails the create. The deferred Close then only returns an error.
+	if err := closeJobFile(envfile); err != nil {
+		log.G(Ctx).Error(err)
+		return nil, nil, err
+	}
 
 	return envs, envs_data, nil
 }
 
 // prepareEnvs reads all Environment variables from a container and append them to a envfile.properties. The values are sh-escaped.
-// It returns the slice containing, if there are Environment variables, the arguments for envfile and its path, or else an empty array.
-func prepareEnvs(Ctx context.Context, config SlurmConfig, podData commonIL.RetrievedPodData, container v1.Container, workDir string) []string {
+// It returns the slice containing, if there are Environment variables, the arguments for envfile and its path, or else an empty array,
+// and an error if the envfile could not be written.
+func prepareEnvs(ctx context.Context, config SlurmConfig, podData commonIL.RetrievedPodData, container v1.Container, workDir string) ([]string, error) {
 	start := time.Now().UnixMicro()
-	span := trace.SpanFromContext(Ctx)
+	span := trace.SpanFromContext(ctx)
 	span.AddEvent("Preparing ENVs for container " + container.Name)
 	var envs []string = []string{}
 	// For debugging purpose only
@@ -875,10 +880,10 @@ func prepareEnvs(Ctx context.Context, config SlurmConfig, podData commonIL.Retri
 	var err error
 
 	if len(container.Env) > 0 || len(container.EnvFrom) > 0 {
-		envs, envs_data, err = createEnvFile(Ctx, config, podData, container, workDir)
+		envs, envs_data, err = createEnvFile(ctx, config, podData, container, workDir)
 		if err != nil {
-			log.G(Ctx).Error(err)
-			return nil
+			log.G(ctx).Error(err)
+			return nil, err
 		}
 	}
 
@@ -889,7 +894,7 @@ func prepareEnvs(Ctx context.Context, config SlurmConfig, podData commonIL.Retri
 		attribute.StringSlice("prepareenvs.container.envs", envs),
 		attribute.StringSlice("prepareenvs.container.envs_data", envs_data)))
 
-	return envs
+	return envs, nil
 }
 
 func getRetrievedContainer(podData *commonIL.RetrievedPodData, containerName string) (*commonIL.RetrievedContainer, error) {
@@ -1385,7 +1390,7 @@ func produceSLURMScript(
 
 	postfix := ""
 
-	fJob, err := os.Create(path + "/job.slurm")
+	fJob, err := createFile(path + "/job.slurm")
 	if err != nil {
 		log.G(Ctx).Error("Unable to create file ", path, "/job.slurm")
 		log.G(Ctx).Error(err)
@@ -1402,7 +1407,7 @@ func produceSLURMScript(
 		log.G(Ctx).Debug("--- Created with correct permission file ", path, "/job.slurm")
 	}
 
-	f, err := os.Create(path + "/job.sh")
+	f, err := createFile(path + "/job.sh")
 	if err != nil {
 		log.G(Ctx).Error("Unable to create file ", path, "/job.sh")
 		log.G(Ctx).Error(err)
@@ -1717,6 +1722,14 @@ func produceSLURMScript(
 		attribute.Int64("preparemounts.duration", duration),
 	))
 
+	// sbatch reads job.slurm and the job job.sh: close them now, and fail on a failed
+	// Close, which is how rclone reports a failed upload.
+	for _, file := range []*os.File{fJob, f} {
+		if err := closeJobFile(file); err != nil {
+			log.G(Ctx).Error("Unable to close ", file.Name(), ": ", err)
+			return "", err
+		}
+	}
 	return fJob.Name(), nil
 }
 
@@ -1768,21 +1781,21 @@ func handleJidAndPodUid(Ctx context.Context, pod v1.Pod, JIDs *map[string]*JidSt
 		return "", err
 	}
 	jid := jidSubmitRe.FindStringSubmatch(output)
-	fJID, err := os.Create(filesPath + "/JobID.jid")
+	fJID, err := createFile(filesPath + "/JobID.jid")
 	if err != nil {
 		log.G(Ctx).Error("Can't create jid_file")
 		return "", err
 	}
 	defer fJID.Close()
 
-	fNS, err := os.Create(filesPath + "/PodNamespace.ns")
+	fNS, err := createFile(filesPath + "/PodNamespace.ns")
 	if err != nil {
 		log.G(Ctx).Error("Can't create namespace_file")
 		return "", err
 	}
 	defer fNS.Close()
 
-	fUID, err := os.Create(filesPath + "/PodUID.uid")
+	fUID, err := createFile(filesPath + "/PodUID.uid")
 	if err != nil {
 		log.G(Ctx).Error("Can't create PodUID_file")
 		return "", err
@@ -1952,6 +1965,69 @@ func enrootMount(src, dst string, readOnly bool) string {
 	return src + ":" + dst
 }
 
+// removeStaleFiles deletes what dir holds beyond the files about to be written,
+// which writeVolumeFile then writes only where they changed. Every container
+// that mounts the volume writes its folder again, and removing the whole folder
+// first failed as not empty on a job directory served over SFTP when another
+// container of the same pod had written it a moment before.
+func removeStaleFiles(dir string, files map[string][]byte) error {
+	keepFile, keepDir := map[string]bool{}, map[string]bool{}
+	for k := range files {
+		k = filepath.Clean(k)
+		keepFile[k] = true
+		for d := filepath.Dir(k); d != "."; d = filepath.Dir(d) {
+			keepDir[d] = true
+		}
+	}
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || p == dir {
+			return err
+		}
+		rel, err := filepath.Rel(dir, p)
+		if err != nil {
+			return err
+		}
+		if (d.IsDir() && keepDir[rel]) || (!d.IsDir() && keepFile[rel]) {
+			return nil
+		}
+		if err := os.RemoveAll(p); err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return filepath.SkipDir
+		}
+		return nil
+	})
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// writeVolumeFile writes a volume's file. A file that already holds these bytes,
+// as written by another container of the pod that mounts the same volume, is
+// left as it is. Other content replaces the file, which gets mode as a new file,
+// also over a read-only one.
+func writeVolumeFile(name string, data []byte, mode os.FileMode) error {
+	// An item path can have folders (dir/file), as with mkdir -p when SHARED_FS
+	// is not set.
+	if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+		return err
+	}
+	if old, err := os.ReadFile(name); err == nil && bytes.Equal(old, data) { //nolint:gosec // the pod's own volume file
+		return nil
+	}
+	if err := os.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return os.WriteFile(name, data, mode)
+}
+
+// closeJobFile closes a file that sbatch or the job reads. With rclone's
+// --vfs-cache-mode minimal, Close of a write-only file waits for the upload and
+// returns its error. A variable so that tests can make it fail.
+var closeJobFile = (*os.File).Close
+
 // For simple volume type like configMap, secret, projectedVolumeMap.
 func mountDataSimpleVolume(
 	Ctx context.Context,
@@ -1971,14 +2047,14 @@ func mountDataSimpleVolume(
 	var volumesHostToContainerPaths []string
 	var envVarNames []string
 
-	err := os.RemoveAll(path + "/" + volumeType + "/" + volumeMount.Name)
+	podVolumeDir := filepath.Join(path, volumeType, volumeMount.Name)
+	err := removeStaleFiles(podVolumeDir, mountDataFiles)
 	if err != nil {
-		log.G(Ctx).Error("Unable to delete root folder")
+		log.G(Ctx).Error("Unable to clean the volume folder ", podVolumeDir)
 		return []string{}, nil, err
 	}
 
 	log.G(Ctx).Info("--- Mounting ", volumeType, ": "+volumeMount.Name)
-	podVolumeDir := filepath.Join(path, volumeType, volumeMount.Name)
 
 	for key := range mountDataFiles {
 		fullPath := filepath.Join(podVolumeDir, key)
@@ -2051,18 +2127,14 @@ func mountDataSimpleVolume(
 			fullPath := filepath.Join(podVolumeDir, k)
 
 			// mode := os.FileMode(0644)
-			err := os.WriteFile(fullPath, v, fileMode)
-			if err != nil {
+			if err := writeVolumeFile(fullPath, v, fileMode); err != nil {
 				log.G(Ctx).Errorf("Could not write %s file %s", volumeType, fullPath)
-				err = os.RemoveAll(fullPath)
-				if err != nil {
-					log.G(Ctx).Error("Unable to remove file ", fullPath)
-					return []string{}, nil, err
+				if rmErr := os.RemoveAll(fullPath); rmErr != nil {
+					log.G(Ctx).Error("Unable to remove file ", fullPath, ": ", rmErr)
 				}
-				return []string{}, nil, err
-			} else {
-				log.G(Ctx).Debugf("--- Written %s file %s", volumeType, fullPath)
+				return []string{}, nil, fmt.Errorf("could not write %s file %s: %w", volumeType, fullPath, err)
 			}
+			log.G(Ctx).Debugf("--- Written %s file %s", volumeType, fullPath)
 		}
 	}
 	duration := time.Now().UnixMicro() - start

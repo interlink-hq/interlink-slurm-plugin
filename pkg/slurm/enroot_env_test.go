@@ -106,9 +106,13 @@ func enrootTestConfig(t *testing.T) SlurmConfig {
 }
 
 // enrootRuntimeCommand assembles an enroot container command as Create.go does.
-func enrootRuntimeCommand(config SlurmConfig, data commonIL.RetrievedPodData, container v1.Container, workDir string) []string {
-	runtimeCommand := prepareRuntimeCommand(config, container, data.Pod.ObjectMeta)
-	runtimeCommand = append(runtimeCommand, prepareEnvs(context.Background(), config, data, container, workDir)...)
+func enrootRuntimeCommand(t *testing.T, config SlurmConfig, data commonIL.RetrievedPodData, container v1.Container, workDir string) []string {
+	t.Helper()
+	envs, err := prepareEnvs(context.Background(), config, data, container, workDir)
+	if err != nil {
+		t.Fatalf("prepareEnvs() error: %v", err)
+	}
+	runtimeCommand := append(prepareRuntimeCommand(config, container, data.Pod.ObjectMeta), envs...)
 	return append(runtimeCommand, "", container.Name+string(data.Pod.UID))
 }
 
@@ -119,7 +123,7 @@ func renderEnrootJob(t *testing.T, config SlurmConfig, data commonIL.RetrievedPo
 	workDir := t.TempDir()
 	pod := data.Pod
 	commands := []ContainerCommand{{
-		runtimeCommand:   enrootRuntimeCommand(config, data, container, workDir),
+		runtimeCommand:   enrootRuntimeCommand(t, config, data, container, workDir),
 		containerName:    container.Name,
 		containerCommand: []string{"true"},
 		containerImage:   container.Image,
@@ -344,7 +348,10 @@ func TestPrepareEnvsSingularityUnchanged(t *testing.T) {
 		},
 	}
 
-	envs := prepareEnvs(context.Background(), SlurmConfig{ContainerRuntime: singularityRuntime}, envTestPodData(container), container, workDir)
+	envs, err := prepareEnvs(context.Background(), SlurmConfig{ContainerRuntime: singularityRuntime}, envTestPodData(container), container, workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	envfilePath := workDir + "/main_envfile.properties"
 	if want := []string{"--env-file", envfilePath}; !slices.Equal(envs, want) {
 		t.Errorf("envs = %q, want %q", envs, want)

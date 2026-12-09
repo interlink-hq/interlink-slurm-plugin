@@ -314,3 +314,11 @@ func GetSessionContext(r *http.Request) string {
 func GetSessionContextMessage(sessionContext string) string {
 	return "HTTP InterLink session " + sessionContext + ": "
 }
+
+// createFile creates or truncates a job file for writing only. On a job directory
+// mounted with rclone --vfs-cache-mode minimal, a new write-only file is uploaded
+// before Close returns, while a file opened read-write, as os.Create does, is
+// uploaded after Close, and can then arrive after sbatch has read it.
+func createFile(name string) (*os.File, error) {
+	return os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o666) //nolint:gosec // the job files, under the plugin's own directories
+}
