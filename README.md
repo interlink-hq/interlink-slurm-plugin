@@ -40,24 +40,24 @@ Note: if you want a quick start setup (using a Docker container), Go is not nece
 
 The following is a simple example of a Pod with a specified command and limits properly set:
 ```yaml
-    apiVersion: v1
-    kind: Pod
-    metadata:
-    name: test-pod
-    annotations:
-        slurm-job.knoc.io/flags: "--job-name=test-pod-cfg -t 2800  --ntasks=8 --nodes=1 --mem-per-cpu=2000"
-    spec:
-    restartPolicy: Never
-    containers:
-    - image: docker://busybox:latest 
-        command: ["echo"]
-        args: ["hello world"]
-        imagePullPolicy: Always
-        name: "hello world"
-        resources:
-            limits: 
-                memory: 100Mi
-                cpu: 2
+apiVersion: v1
+kind: Pod
+metadata:
+  name: test-pod
+  annotations:
+    slurm-job.vk.io/flags: "--job-name=test-pod-cfg -t 2800"
+spec:
+  restartPolicy: Never
+  containers:
+  - name: hello-world
+    image: docker://busybox:latest
+    command: ["echo"]
+    args: ["hello world"]
+    imagePullPolicy: Always
+    resources:
+      limits:
+        memory: 100Mi
+        cpu: 2
 ```
 
 
@@ -570,7 +570,7 @@ kind: Pod
 metadata:
   name: hostpath-pod
   namespace: interlink
-  annotations: {"slurm-job.knoc.io/flags": "--job-name=test-pod"}
+  annotations: {"slurm-job.vk.io/flags": "--job-name=test-pod"}
 
 spec:
   restartPolicy: Never
