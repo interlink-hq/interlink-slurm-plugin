@@ -227,6 +227,8 @@ It is possible to specify Annotations when submitting Pods to the K8S cluster. A
 | slurm-job.vk.io/pre-exec | Used to add commands to be executed before the Job starts. It adds a command in the SLURM batch file after the #SBATCH directives |
 | slurm-job.vk.io/singularity-mounts | Used to add mountpoints to the Singularity Containers |
 | slurm-job.vk.io/singularity-options | Used to specify Singularity arguments |
+| slurm-job.vk.io/enroot-mounts | Used to add mountpoints to the Enroot containers, for example `--mount /data:/data`. Only read with `ContainerRuntime: enroot` |
+| slurm-job.vk.io/enroot-options | Used to specify `enroot start` arguments. Only read with `ContainerRuntime: enroot` |
 | slurm-job.vk.io/image-root | Used to specify the root path of the Singularity Image |
 | slurm-job.vk.io/flags | Used to specify SLURM flags. These flags will be added to the SLURM script in the form of #SBATCH flag1, #SBATCH flag2, etc |
 | slurm-job.vk.io/mpi-flags | Used to prepend "mpiexec -np $SLURM_NTASKS \*flags\*" to the Singularity Execution |
@@ -517,6 +519,9 @@ building the docker image (`docker compose up -d --build --force-recreate` will 
 | SingularityPath | path to your Singularity binary |
 | SingularityPrefix | prefix to add to Singularity image names |
 | SingularityDefaultOptions | array of default options to pass to Singularity commands |
+| ContainerRuntime | Container runtime of the jobs: `singularity` (the default) or `enroot`. The plugin does not start with any other value |
+| EnrootPath | path to your Enroot binary. Has no default, so set it when `ContainerRuntime` is `enroot` |
+| EnrootDefaultOptions | array of default options to pass to `enroot start`, for example `["--rw"]`. Empty by default. See [Current limitations](docs/docs/tutorial-users/02-limitations.md) for `--conf` |
 | ExportPodData | Set it to true if you want to export Pod's ConfigMaps and Secrets as mountpoints in your Singularity Container |
 | DataRootFolder | Specify where to store the exported ConfigMaps/Secrets locally |
 | Namespace | Namespace where Pods in your K8S will be registered |
@@ -547,6 +552,8 @@ within the SLURM config file.
 | SIDECARPORT | the Sidecar listening port. Docker default is 4000, Slurm default is 4001. |
 | SBATCHPATH | path to your Slurm's sbatch binary. Overwrites SbatchPath. |
 | SCANCELPATH | path to your Slurm's scancel binary. Overwrites ScancelPath. |
+| SINFOPATH | path to your Slurm's sinfo binary. Overwrites SinfoPath. |
+| SINGULARITYPATH | path to your Singularity binary. Overwrites SingularityPath. |
 | SHARED_FS | set this env to "true" to save configmaps values inside files directly mounted to Singularity containers instead of using ENVS to create them later |
 | CUSTOMKUBECONF | path to a service account kubeconfig |
 | TSOCKS | true or false, to use tsocks library allowing proxy networking. Working on Slurm sidecar at the moment. Overwrites Tsocks. |
